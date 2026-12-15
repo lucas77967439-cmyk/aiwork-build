@@ -82,6 +82,15 @@ const TASKS: &[SchedTask] = &[
     // F-80 Qoder 每日签到：默认 10:15 单次覆盖「0 点签到」与「10:00 登录奖励」双活动
     //（§2.2 调度设计结论；settings.qoder_checkin_hhmm 可改，任务配置页）
     SchedTask { key: "qoder-checkin", name: "Qoder 每日签到", hhmm: "10:15", kind: "fix" },
+    // CodeArts 每日签到（华为云码道，积分制套餐用户每日最高 1000 积分）：
+    // 默认 10:15（与 codearts_settings.checkin_hhmm 默认一致，settings 可改错峰）
+    SchedTask { key: "codearts-checkin", name: "CodeArts 每日签到", hhmm: "10:15", kind: "fix" },
+    // CodeArts 积分数据同步：每日 23:40 落快照（与 Trae/Qoder 同款 credits 模式）
+    SchedTask { key: "codearts-credits-snapshot", name: "CodeArts 积分数据同步", hhmm: "23:40", kind: "credits" },
+    // CodeArts 官方用量数据同步（每日拉官网 SyncUserDailyIndicators 明细落库，积分看板
+    // 官方源 tab 数据源）：默认 daily 23:50 错峰积分快照 23:40；模式/时刻由
+    // codearts_settings.usage_sync_mode/usage_sync_hhmm 独立维护（环境配置页任务配置）
+    SchedTask { key: "codearts-usage-sync", name: "CodeArts 官方用量数据同步", hhmm: "23:50", kind: "credits" },
     // Buddy 国际版每日活跃打卡（阶段 3b，§4.5 补篇）：网页会话 + 沙箱 ACP 跑完一轮
     // → completed 后服务端自动入账 30/50 积分（无 claim 端点）；默认 09:20 可改
     //（settings.buddy_ai_checkin_hhmm）；开关独立（buddy_ai_checkin_enabled，默认关）
@@ -109,6 +118,9 @@ const TASKS: &[SchedTask] = &[
     // F-80 Qoder 凭证 6h 兜底刷新（kind "refresh" → EveryHours(6)；hhmm 不参与判定）。
     // 空池空转；开关独立（settings.qoder_token_renew_enabled，默认开，环境配置页可关）
     SchedTask { key: "qoder-refresh", name: "Qoder 凭证定时刷新", hhmm: "06:00", kind: "refresh" },
+    // CodeArts OAuth 凭证 6h 兜底刷新（kind "refresh" → EveryHours(6)；hhmm 不参与判定）：
+    // 提前 7h 窗口续期，跨进程锁防 refresh_token 争抢（STS5.1806 事故根因）
+    SchedTask { key: "codearts-refresh", name: "CodeArts 凭证定时刷新", hhmm: "06:10", kind: "refresh" },
     // Qoder 会话流水定时合并（kind "compact" → EveryHours(6)；hhmm 不参与判定）：
     // 每 6 小时把「7 天前」的请求级流水按 (date, uid, preview) 合并为单行
     // （幂等自愈，积分/token 合计不变；历史行 session_id 为随机值，按 preview
@@ -126,6 +138,9 @@ const TASKS: &[SchedTask] = &[
     // Buddy 国际版模型目录同步（2026-10-16）：/v3/config 直连拉取（动态目录替换，
     // 与 API 服务启动挂点互补）；开关/时刻独立（默认开，05:55 错峰）
     SchedTask { key: "buddy-ai-catalog-sync", name: "Buddy 国际版模型目录同步", hhmm: "05:55", kind: "models" },
+    // CodeArts 模型目录同步：签名 GET /v1/model/builtin → 原子替换 kv 缓存；
+    // 默认开（无账号时内部静默跳过），05:58 错峰 Buddy 国际版
+    SchedTask { key: "codearts-catalog-sync", name: "CodeArts 模型目录同步", hhmm: "05:58", kind: "models" },
 ];
 
 /// 启动调度线程（main.rs setup 调用；启动 90s 后首跑，避开启动高峰）
@@ -146,6 +161,20 @@ const RETRY_COOLDOWN_MS: i64 = 30 * 60_000;
 /// 重任务（快照/用量同步）背靠背连跑会形成分钟级 CPU 爆发（实测 103s），任务间
 /// 睡眠错开峰值，给系统留出处理其他负载的余量。
 const TICK_STAGGER_SECS: u64 = 30;
+/// 夜间重任务窗口（23:30–23:55）的错峰间隔：该窗口集中了 7 个重任务（WB 积分/
+/// CodeArts/Qoder/Trae/buddy-ai/Trae 明细/CodeArts 用量），单任务实测 30–40s，
+/// 默认 30s 错峰不足以把它们真正拉开，多个任务仍会重叠在单连接 SQLite 上。
+/// 120s 让相邻任务基本串行完成（含大键读写），避开与前端 3s 轮询命令的争用。
+const NIGHT_STAGGER_SECS: u64 = 120;
+
+/// 按当前 HH:MM 选择错峰间隔（夜间重任务窗口用更大值）
+fn stagger_secs(now_hm: &str) -> u64 {
+    if now_hm >= "23:30" && now_hm < "23:55" {
+        NIGHT_STAGGER_SECS
+    } else {
+        TICK_STAGGER_SECS
+    }
+}
 /// hourly 模式节流：距上次成功执行 ≥1h 才再跑（失败走退避冷却，不受此门限制）
 const HOURLY_INTERVAL_MS: i64 = 60 * 60_000;
 /// qoder-refresh 档位：每 6 小时兜底刷新一次凭证（设计 v1.3 §M4；
@@ -174,6 +203,24 @@ enum SchedPlan {
 /// credits 类任务的同步模式（空/未知值按各平台默认处理——every_hours 每2小时
 /// （issue #82 会话明细定时落盘），state::settings 已归一空值，此处兜底未知值）
 fn credits_sync_mode(st: &AppState, key: &str) -> String {
+    // CodeArts 官方用量同步：模式存 codearts_settings（off/hourly/every_hours/daily）；
+    // 独立 early-return（local String 无法以 &str 并入下方 match），非法值归一 every_hours
+    if key == "codearts-usage-sync" {
+        let m = crate::commands::codearts::load_settings(st).usage_sync_mode;
+        return match m.trim() {
+            // 仅接受前端四档（off/hourly/every_hours/daily）——every_days 无配套
+            // 间隔配置（credits_sync_days 未列本任务），接受会落 EveryDays(1)
+            // 语义漂移（随机时刻、忽略 usage_sync_hhmm）
+            "off" | "hourly" | "daily" | "every_hours" => m.trim().to_string(),
+            _ => "every_hours".to_string(),
+        };
+    }
+    // CodeArts 积分快照：恒每日（该平台无 hourly/every_hours 档位，23:40 恒开，
+    // 见 run_codearts_credits_snapshot 注释）；走下方 match 会被 Trae 的
+    // trae_credits_sync_mode 误吞，独立 early-return 兜底。
+    if key == "codearts-credits-snapshot" {
+        return "daily".to_string();
+    }
     let s = st.settings();
     let raw = match key {
         "wb-credits-snapshot" => s.wb_credits_sync_mode.as_str(),
@@ -190,6 +237,12 @@ fn credits_sync_mode(st: &AppState, key: &str) -> String {
 
 /// credits 类任务 every_hours 模式的间隔小时数：非法/越界回退 2（1..=24）
 fn credits_sync_hours(st: &AppState, key: &str) -> i64 {
+    // CodeArts 官方用量同步：codearts_settings 无独立间隔字段（前端固定「每 2 小时」），
+    // 必须显式固定为 2——落 default 分支会误读 Trae 的 trae_credits_sync_hours，
+    // 用户改 Trae 间隔会把 CodeArts 用量同步静默拖慢
+    if key == "codearts-usage-sync" {
+        return 2;
+    }
     let s = st.settings();
     let raw = match key {
         "wb-credits-snapshot" => s.wb_credits_sync_hours.as_str(),
@@ -229,6 +282,15 @@ fn sched_plan(st: &AppState, t: &SchedTask) -> SchedPlan {
             _ => SchedPlan::Daily(effective_hhmm(st, t)),
         },
         // Qoder 凭证兜底刷新：固定每 6 小时（hhmm 不参与判定；开关 settings.qoder_token_renew_enabled）
+        "refresh" if t.key == "codearts-refresh" => {
+            // CodeArts 续期间隔可配（issue #236）：codearts_settings.token_renew_interval_hours
+            // （1..=6，默认 1h——STS 有效期约 2h，6h 间隔长于凭据寿命）。间隔必须 ≤6h
+            // （lazy 窗口 7h > 间隔才保证任一 tick 必命中）；非法值 clamp 回 1..=6
+            let hours = crate::commands::codearts::load_settings(st)
+                .token_renew_interval_hours
+                .clamp(1, REFRESH_INTERVAL_HOURS);
+            SchedPlan::EveryHours(hours)
+        }
         "refresh" => SchedPlan::EveryHours(REFRESH_INTERVAL_HOURS),
         // Trae JWT 续期（issue #201 P2）：固定每 6 小时（hhmm 不参与判定；开关 settings.jwt_renew_enabled）；
         // 真实刷新仍由 lazy_refresh_needed 门控，轮换频率不因调度加密而增加
@@ -251,6 +313,11 @@ fn board_platform(key: &str) -> Option<&'static str> {
         // T3 审查修复：buddy-ai 积分同步任务写入 buddy_ai_credits_cache 与池快照
         // 后，BuddyAi 看板同款联动（此前缺映射致看板数据滞后到下次手动刷新）
         "buddy-ai-credits-sync" => Some("buddy-ai"),
+        // CodeArts 官方用量同步落库后积分看板（官方源 tab）静默重读
+        "codearts-usage-sync" => Some("codearts"),
+        // CodeArts 积分快照同款联动：每日 23:40 快照落库后常开的 CodeArts 积分
+        // 看板静默重读（此前缺映射，看板滞后到手动刷新——与 usage-sync 同属遗漏）
+        "codearts-credits-snapshot" => Some("codearts"),
         _ => None,
     }
 }
@@ -278,14 +345,25 @@ fn tick(app: &AppHandle, st: &AppState) {
                 continue;
             }
             SchedPlan::Daily(hhmm) => {
-                if last_run_date(st, t.key).as_deref() == Some(today.as_str()) {
-                    continue;
+                // 随机签到模式（tasks/random_checkin.rs）：触发判定下沉到任务分支
+                //（每账号当日随机时刻逐个到期，HH:MM 不作门槛；last_run_date 仅在
+                // 全部账号终态 mark_run 后用于关闭当日——中间轮次不 mark_run，
+                // last_run_date 保持旧值，后续 tick 可继续处理后续时段账号）
+                if crate::tasks::random_checkin::random_enabled(st, t.key) {
+                    if last_run_date(st, t.key).as_deref() == Some(today.as_str()) {
+                        continue;
+                    }
+                    "随机签到".to_string()
+                } else {
+                    if last_run_date(st, t.key).as_deref() == Some(today.as_str()) {
+                        continue;
+                    }
+                    // HH:MM 零填充，字符串比较即时间序
+                    if now_hm.as_str() < hhmm.as_str() {
+                        continue;
+                    }
+                    format!("每日 {hhmm}")
                 }
-                // HH:MM 零填充，字符串比较即时间序
-                if now_hm.as_str() < hhmm.as_str() {
-                    continue;
-                }
-                format!("每日 {hhmm}")
             }
             SchedPlan::Hourly => {
                 if let Some(ts) = last_run_ts(st, t.key) {
@@ -322,8 +400,12 @@ fn tick(app: &AppHandle, st: &AppState) {
         // 任务单 tick 连跑，实测 103s CPU 爆发），先隔一个间隔再跑下一个。睡眠只
         // 发生在后台调度线程自身；触发判定用的 now_hm 取自 tick 起点，「已过 HH:MM」
         // 语义不受影响，仅执行时刻顺延。
+        // 夜间重任务窗口加大错峰：23:30–23:55 是全天唯一把 7 个重任务（WB 积分/
+        // CodeArts/Qoder/Trae/buddy-ai/Trae 明细/CodeArts 用量）叠在 20 分钟内的
+        // 时段，单任务实测 30–40s，默认 30s 错峰不够——多个任务仍会重叠在单连接
+        // SQLite 上，与前端 3s 轮询命令争用。此窗口内改用 NIGHT_STAGGER_SECS。
         if ran_this_tick > 0 {
-            std::thread::sleep(std::time::Duration::from_secs(TICK_STAGGER_SECS));
+            std::thread::sleep(std::time::Duration::from_secs(stagger_secs(&now_hm)));
         }
         ran_this_tick += 1;
         let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -356,6 +438,9 @@ fn tick(app: &AppHandle, st: &AppState) {
                         &st.data_dir,
                         &format!("[调度器] {}（{}）：{}（不记当日已跑，稍后重试）", t.name, trigger, summary),
                     );
+                } else if v.get("skipped_pending_random").is_some() {
+                    // 随机签到仍有账号未到随机时刻：不 mark_run（后续 tick 继续）、
+                    // 静默（每日随机模式会持续数小时，落日志会刷屏）
                 } else if v.get("skipped_empty_pool").is_none() {
                     mark_run(st, t.key, &today, &summary);
                     fs_utils::app_log(&st.data_dir, &format!("[调度器] {}（{}）：{}", t.name, trigger, summary));
@@ -435,6 +520,8 @@ fn effective_hhmm(st: &AppState, t: &SchedTask) -> String {
         "wb-credits-snapshot" => Some(st.settings().wb_credits_sync_hhmm),
         "trae-credits-snapshot" => Some(st.settings().trae_credits_sync_hhmm),
         "qoder-checkin" => Some(st.settings().qoder_checkin_hhmm),
+        "codearts-checkin" => Some(crate::commands::codearts::load_settings(st).checkin_hhmm),
+        "codearts-usage-sync" => Some(crate::commands::codearts::load_settings(st).usage_sync_hhmm),
         "buddy-ai-checkin" => Some(st.settings().buddy_ai_checkin_hhmm),
         "buddy-ai-renew" => Some(st.settings().buddy_ai_renew_hhmm),
         "buddy-ai-credits-sync" => Some(st.settings().buddy_ai_credits_sync_hhmm),
@@ -443,6 +530,7 @@ fn effective_hhmm(st: &AppState, t: &SchedTask) -> String {
         "wb-catalog-sync" => Some(st.settings().wb_catalog_sync_hhmm),
         "trae-models-sync" => Some(st.settings().trae_models_sync_hhmm),
         "qoder-catalog-sync" => Some(st.settings().qoder_catalog_sync_hhmm),
+        "codearts-catalog-sync" => Some(st.settings().codearts_catalog_sync_hhmm),
         "doubao-checkin" => Some(st.settings().doubao_checkin_hhmm),
         "doubao-sync" => Some(st.settings().doubao_sync_hhmm),
         _ => None,
@@ -481,6 +569,15 @@ fn enabled(st: &AppState, key: &str) -> bool {
         "wb-growth" => st.settings().wb_growth_enabled,
         // F-80 Qoder：签到跟随环境配置开关（qoder_settings.auto_checkin 默认开）
         "qoder-checkin" => crate::commands::qoder::load_settings(st).auto_checkin,
+        // CodeArts：签到跟随 codearts_settings.auto_checkin（默认开）
+        "codearts-checkin" => crate::commands::codearts::load_settings(st).auto_checkin,
+        // CodeArts 积分快照：每日一次恒开（无独立模式开关）
+        "codearts-credits-snapshot" => true,
+        // CodeArts 凭证兜底续期：每 6h 惰性刷新（默认开，环境配置页任务配置可关；
+        // 空池空转，永久失败落 needs_relogin）
+        "codearts-refresh" => crate::commands::codearts::load_settings(st).token_renew_enabled,
+        // CodeArts 官方用量数据同步：usage_sync_mode=off 即关闭（默认 daily）
+        "codearts-usage-sync" => credits_sync_mode(st, key) != "off",
         // Buddy 国际版每日活跃打卡（阶段 3b）：独立开关（默认关，国际档显式开启制）
         "buddy-ai-checkin" => crate::commands::workbuddy::buddy_ai_checkin_enabled(st),
         // Buddy 国际版凭证兜底续期（2026-10-16，默认开，任务配置页可关）
@@ -495,6 +592,8 @@ fn enabled(st: &AppState, key: &str) -> bool {
         "doubao-quota" => st.settings().doubao_quota_enabled,
         // 豆包每日签到：环境配置页可关（默认开）
         "doubao-checkin" => st.settings().doubao_checkin_enabled,
+        // Trae 每日签到：环境配置页可关（issue #255，默认开；CLI 计划任务同款判定）
+        "trae-checkin" => st.settings().trae_checkin_enabled,
         // 看板数据同步（积分/Token/消耗明细）：mode=off 即关闭（其余模式均视为启用；
         // buddy-ai 旧 enabled 布尔已由 state 归一化派生进 mode）
         "wb-credits-snapshot" | "trae-credits-snapshot" | "trae-usage-sync" | "qoder-credits-snapshot"
@@ -506,6 +605,8 @@ fn enabled(st: &AppState, key: &str) -> bool {
         "buddy-ai-catalog-sync" => st.settings().buddy_ai_catalog_sync_enabled,
         "trae-models-sync" => st.settings().trae_models_sync_enabled,
         "qoder-catalog-sync" => st.settings().qoder_catalog_sync_enabled,
+        // CodeArts 模型目录同步（CodeArts 资源调度页可改；空池内部静默跳过）
+        "codearts-catalog-sync" => st.settings().codearts_catalog_sync_enabled,
         // 其余任务幂等且低风险，恒开（Trae 签到 run_round 自带状态核验）
         _ => true,
     }
@@ -536,10 +637,74 @@ fn run_task(
             if accounts.accounts.is_empty() {
                 return Ok(json!({ "ok": true, "skipped": "无 Trae 账号", "skipped_empty_pool": true }));
             }
+            // 随机签到模式（tasks/random_checkin.rs）：按「已到期 && 今日未终态」过滤
+            // 账号后只跑到期子集（无到期账号不进入轮次，留待后续 tick）
+            let mut round_accounts: Vec<crate::models::RawAccount> = accounts.accounts.clone();
+            let mut random_pending = 0usize;
+            if crate::tasks::random_checkin::random_enabled(st, "trae-checkin") {
+                let uids: Vec<String> = accounts
+                    .accounts
+                    .iter()
+                    .map(|a| a.user_id.clone().unwrap_or_default())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                // 全空 user_id（异常导入形态）改跳过（审查修复）：此前 fail-open
+                // 全量轮次——空 uid 账号在结果表永不落行（record_today 过滤空 uid）、
+                // 无终态可判，午夜后首个 tick 整池真实签到且零日志。跳过本轮 + 补
+                // skipped_empty_pool 豁免键：tick 静默不 mark_run（不误报「每日签到
+                // 完成」）、每 60s 重试，当日修复导入即恢复（与空池豁免
+                // 「漏跑=丢收益」口径一致）
+                if uids.is_empty() {
+                    log_empty_uid_defect_daily(
+                        st,
+                        &format!(
+                            "Trae 随机签到: {} 个账号 user_id 全空（结果表无法跟踪），随机模式跳过；请检查账号导入",
+                            accounts.accounts.len()
+                        ),
+                    );
+                    return Ok(json!({
+                        "ok": true,
+                        "skipped": "Trae 账号 user_id 全空（导入数据缺陷），本轮跳过",
+                        "skipped_empty_pool": true,
+                    }));
+                }
+                {
+                    let plan = crate::tasks::random_checkin::filter_due(
+                        st,
+                        crate::tasks::random_checkin::PLAT_TRAE,
+                        &uids,
+                        true,
+                    );
+                    if plan.due.is_empty() {
+                        return Ok(crate::tasks::random_checkin::skip_payload("Trae", &plan));
+                    }
+                    random_pending = plan.pending;
+                    // 审查修复（M）：混合形态（部分账号 user_id 为空）下空 uid 账号被
+                    // retain 剔除且结果表永不落行——随机模式全天不会签它们且此前无
+                    // 任何痕迹。落日志说明（按日去重，审查修复：每 tick 刷屏），便于
+                    // 发现导入数据缺陷
+                    let empty_uid = accounts
+                        .accounts
+                        .iter()
+                        .filter(|a| a.user_id.as_deref().map(str::is_empty).unwrap_or(true))
+                        .count();
+                    if empty_uid > 0 {
+                        log_empty_uid_defect_daily(
+                            st,
+                            &format!("Trae 随机签到: {empty_uid} 个账号 user_id 为空（结果表无法跟踪），随机模式跳过；请检查账号导入"),
+                        );
+                    }
+                    let due: std::collections::HashSet<&str> =
+                        plan.due.iter().map(String::as_str).collect();
+                    round_accounts.retain(|a| due.contains(a.user_id.as_deref().unwrap_or("")));
+                }
+            }
             let retry = st.settings().retry.max(0) as u32;
             let mut events: Vec<Value> = Vec::new();
-            let done =
-                super::trae_checkin::run_round(st, &accounts.accounts, retry, &mut |ev| events.push(ev.clone()));
+            let mut done =
+                super::trae_checkin::run_round(st, &round_accounts, retry, &mut |ev| events.push(ev.clone()));
+            // 随机模式仍有未到期账号 → skipped_pending_random（tick 不 mark_run、静默）
+            attach_random_pending(&mut done, random_pending, "Trae");
             let failed = done.get("failed").and_then(Value::as_i64).unwrap_or(0);
             let failed_permanent = events
                 .iter()
@@ -586,6 +751,39 @@ fn run_task(
             if pool.get("accounts").and_then(Value::as_array).map(|a| a.is_empty()).unwrap_or(true) {
                 return Ok(json!({ "ok": true, "skipped": "无 WorkBuddy 账号", "skipped_empty_pool": true }));
             }
+            // 随机签到模式（tasks/random_checkin.rs）：按「已到期 && 今日未终态」过滤
+            // 账号（无到期账号不占轮次锁；opts.uids 只跑到期子集）
+            let mut opts = super::wb_checkin::CheckinOpts::daily();
+            let mut random_pending = 0usize;
+            if crate::tasks::random_checkin::random_enabled(st, "wb-checkin") {
+                let all_uids: Vec<String> = pool
+                    .get("accounts")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .map(|x| x.get("id").and_then(Value::as_str).unwrap_or("").to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                // 审查修复：空池/池读取失败（all_uids 空）不过滤、全量轮次 fail-open
+                //——空池由轮次自身 skipped_empty_pool 豁免（不 mark_run）；此处若
+                // 直接 skip_payload(all_done) 会 mark_run 误关当日，当日导入账号
+                // 失去调度补打机会
+                if !all_uids.is_empty() {
+                    let plan = crate::tasks::random_checkin::filter_due(
+                        st,
+                        crate::tasks::random_checkin::PLAT_WB,
+                        &all_uids,
+                        true,
+                    );
+                    if plan.due.is_empty() {
+                        return Ok(crate::tasks::random_checkin::skip_payload("WorkBuddy", &plan));
+                    }
+                    random_pending = plan.pending;
+                    opts.uids = plan.due;
+                }
+            }
             let _round = match crate::commands::workbuddy::try_acquire_wb_round("调度器签到", &st.data_dir) {
                 Ok(g) => g,
                 Err(why) => {
@@ -608,9 +806,9 @@ fn run_task(
             let mut events: Vec<Value> = Vec::new();
             // issue #134 方案1：后台轮次同步转发进度事件（此前空闭包，前端运行态
             // 零显示，用户点击必撞锁且不可见原因）
-            let done = super::wb_checkin::run_checkin_round(
+            let mut done = super::wb_checkin::run_checkin_round(
                 st,
-                &super::wb_checkin::CheckinOpts::daily(),
+                &opts,
                 &mut |ev| {
                     if let Some(a) = app {
                         crate::commands::workbuddy::emit_wb_event(a, ev);
@@ -618,6 +816,8 @@ fn run_task(
                     events.push(ev.clone());
                 },
             );
+            // 随机模式仍有未到期账号 → skipped_pending_random（tick 不 mark_run、静默）
+            attach_random_pending(&mut done, random_pending, "WB");
             let ok = done.get("ok").and_then(Value::as_i64).unwrap_or(0);
             let already = done.get("already").and_then(Value::as_i64).unwrap_or(0);
             let failed = done.get("failed").and_then(Value::as_i64).unwrap_or(0);
@@ -720,6 +920,45 @@ fn run_task(
         // 审查修复（第6项）：瞬时失效之外还存在不可自愈的永久失效（封禁/会话失效/
         // refresh 永久拒绝），连续 ≥3 整轮全败当日暂停，不再全天冷却空转
         "buddy-ai-checkin" => {
+            // 随机签到模式（tasks/random_checkin.rs）：按「已到期 && 今日未终态」过滤
+            // 账号（先于轮次锁，无到期账号不占锁、不空转）
+            let mut uids_filter: Option<Vec<String>> = None;
+            let mut random_pending = 0usize;
+            if crate::tasks::random_checkin::random_enabled(st, "buddy-ai-checkin") {
+                // 花名册口径与 run_checkin_round 内部一致：仅含凭证账号（无凭证账号
+                // 永不产生结果、不会到终态，混入会令当日永不关闭且每 tick 空轮）
+                let store = crate::tasks::wb_common::buddy_ai_token_store_load(&st.data_dir);
+                let tokens = store.get("tokens").and_then(Value::as_object).cloned().unwrap_or_default();
+                let all_uids: Vec<String> = crate::commands::workbuddy::buddy_pool_roster(st)
+                    .into_iter()
+                    .filter(|(id, _, _)| {
+                        tokens
+                            .get(id)
+                            .and_then(|r| r.get("access_token"))
+                            .and_then(Value::as_str)
+                            .map(|t| !t.is_empty())
+                            .unwrap_or(false)
+                    })
+                    .map(|(id, _, _)| id)
+                    .filter(|id| !id.is_empty())
+                    .collect();
+                // 审查修复：花名册空（空池/读取失败）不过滤、全量轮次 fail-open——
+                // 空池由轮次自身 skipped_empty_pool 豁免（不 mark_run），此处直接
+                // skip_payload(all_done) 会 mark_run 误关当日
+                if !all_uids.is_empty() {
+                    let plan = crate::tasks::random_checkin::filter_due(
+                        st,
+                        crate::tasks::random_checkin::PLAT_BUDDY_AI,
+                        &all_uids,
+                        true,
+                    );
+                    if plan.due.is_empty() {
+                        return Ok(crate::tasks::random_checkin::skip_payload("Buddy 国际版", &plan));
+                    }
+                    random_pending = plan.pending;
+                    uids_filter = Some(plan.due);
+                }
+            }
             let Ok(_round) = crate::commands::workbuddy::try_acquire_buddy_ai_round() else {
                 return Ok(json!({ "ok": true, "skipped": "已有 buddy-ai 打卡任务在执行中，本轮跳过", "skipped_busy": true }));
             };
@@ -738,7 +977,9 @@ fn run_task(
                 }));
             }
             let mut events: Vec<Value> = Vec::new();
-            let done = super::buddy_ai_checkin::run_checkin_round(st, runtime, &mut |ev| events.push(ev.clone()));
+            let mut done = super::buddy_ai_checkin::run_checkin_round(st, runtime, uids_filter, &mut |ev| events.push(ev.clone()));
+            // 随机模式仍有未到期账号 → skipped_pending_random（tick 不 mark_run、静默）
+            attach_random_pending(&mut done, random_pending, "Buddy 国际版");
             // 审查 #15：空池空轮透传 skipped_empty_pool——tick 据此不 mark_run 且
             // 静默（当日新增账号保留调度补打机会）；连击统计无需更新（ok/already/
             // failed 全 0，buddy_ai_streak_next 原值返回），提前返回省一次判定
@@ -801,14 +1042,50 @@ fn run_task(
             if pool.get("accounts").and_then(Value::as_array).map(|a| a.is_empty()).unwrap_or(true) {
                 return Ok(json!({ "ok": true, "skipped": "无 Qoder 账号", "skipped_empty_pool": true }));
             }
+            // 随机签到模式（tasks/random_checkin.rs）：按「已到期 && 今日未终态」过滤
+            // 账号（无到期账号不占轮次锁；opts.uids 只跑到期子集）
+            let mut random_pending = 0usize;
+            let mut uids_filter: Vec<String> = Vec::new();
+            if crate::tasks::random_checkin::random_enabled(st, "qoder-checkin") {
+                let all_uids: Vec<String> = pool
+                    .get("accounts")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .map(|x| x.get("id").and_then(Value::as_str).unwrap_or("").to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                // 审查修复：空池/池读取失败（all_uids 空）不过滤、全量轮次 fail-open
+                //（同 wb-checkin：skip_payload(all_done) 会 mark_run 误关当日）
+                if !all_uids.is_empty() {
+                    let plan = crate::tasks::random_checkin::filter_due(
+                        st,
+                        crate::tasks::random_checkin::PLAT_QODER,
+                        &all_uids,
+                        true,
+                    );
+                    if plan.due.is_empty() {
+                        return Ok(crate::tasks::random_checkin::skip_payload("Qoder", &plan));
+                    }
+                    random_pending = plan.pending;
+                    uids_filter = plan.due;
+                }
+            }
             // 抢不到轮次锁（UI 路径正在签到）= 幂等跳过而非失败：返 Err 会被调度器记
             // 当日首败并推送「签到失败」误报通知（签到本身未失败，UI 路径会照常完成）
             let Ok(_round) = crate::tasks::qoder_checkin::try_acquire_qoder_round() else {
                 // skipped_busy：tick 据此跳过 mark_run（保留当日后续 tick 重试机会）
                 return Ok(json!({ "ok": true, "skipped": "已有 Qoder 签到任务在执行中，本轮跳过", "skipped_busy": true }));
             };
-            let opts = super::qoder_checkin::QoderCheckinOpts::daily();
-            let done = super::qoder_checkin::run_checkin_round(st, &opts, runtime, &mut |_| {});
+            let mut opts = super::qoder_checkin::QoderCheckinOpts::daily();
+            if !uids_filter.is_empty() {
+                opts.uids = uids_filter;
+            }
+            let mut done = super::qoder_checkin::run_checkin_round(st, &opts, runtime, &mut |_| {});
+            // 随机模式仍有未到期账号 → skipped_pending_random（tick 不 mark_run、静默）
+            attach_random_pending(&mut done, random_pending, "Qoder");
             // 审查 M-1：存在失败账号时返 Err，交调度器 30 分钟冷却重试（暂态失败自愈）。
             // P2 重试口径：永久性认证失败与 BLOCKED 从重试判定剔除；empty_campaigns
             //（无签到任务）2026-11-21 起归类 skip、不计入 failed，天然豁免重试
@@ -841,6 +1118,65 @@ fn run_task(
         // runtime 传入网关运行态，成功行快照三键拨新进 qoder_pool（issue #102
         // 运行期保鲜，对齐 trae-credits-snapshot 的 issue #67 口径）
         "qoder-credits-snapshot" => super::qoder_credits::run_snapshot_task(st, runtime),
+        // CodeArts 每日签到：与 CLI 同款；空池豁免 + 暂态失败返 Err 交冷却重试，
+        // 永久认证失败与"未到刷新时间"剔除（重试注定失败/无意义）
+        "codearts-checkin" => {
+            let pool = crate::store::docs::codearts_pool_load_checked(&crate::store::db(&st.data_dir))
+                .map_err(|e| format!("CodeArts 账号池读取失败：{e}"))?;
+            if pool.get("accounts").and_then(Value::as_array).map(|a| a.is_empty()).unwrap_or(true) {
+                return Ok(json!({ "ok": true, "skipped": "无 CodeArts 账号", "skipped_empty_pool": true }));
+            }
+            // 随机签到模式（tasks/random_checkin.rs）：按「已到期 && 今日未终态」过滤
+            // 账号（opts.user_ids 只跑到期子集）
+            let mut opts = super::codearts_checkin::CodeartsCheckinOpts::daily();
+            let mut random_pending = 0usize;
+            if crate::tasks::random_checkin::random_enabled(st, "codearts-checkin") {
+                let all_uids: Vec<String> = pool
+                    .get("accounts")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .map(|x| x.get("id").and_then(Value::as_str).unwrap_or("").to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                // 审查修复：空池/池读取失败（all_uids 空）不过滤、全量轮次 fail-open
+                //（同 wb-checkin：skip_payload(all_done) 会 mark_run 误关当日）
+                if !all_uids.is_empty() {
+                    let plan = crate::tasks::random_checkin::filter_due(
+                        st,
+                        crate::tasks::random_checkin::PLAT_CODEARTS,
+                        &all_uids,
+                        true,
+                    );
+                    if plan.due.is_empty() {
+                        return Ok(crate::tasks::random_checkin::skip_payload("CodeArts", &plan));
+                    }
+                    random_pending = plan.pending;
+                    opts.user_ids = Some(plan.due);
+                }
+            }
+            let mut done = super::codearts_checkin::run_checkin_round(st, &opts, &mut |_| {});
+            // 随机模式仍有未到期账号 → skipped_pending_random（tick 不 mark_run、静默）
+            attach_random_pending(&mut done, random_pending, "CodeArts");
+            let failed = done.get("failed").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            let failed_empty = done.get("failed_empty_campaigns").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            let failed_perm = done.get("failed_permanent").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            if failed - failed_empty - failed_perm > 0 {
+                return Err(format!("CodeArts 签到：{failed} 个账号失败（稍后自动重试）"));
+            }
+            Ok(done)
+        }
+        // CodeArts 积分快照（与 CLI 同款；空池空转）；runtime 传入网关运行态，
+        // 成功行快照三键拨新进 codearts_pool（运行期保鲜，对齐 qoder issue #102）
+        "codearts-credits-snapshot" => super::codearts_credits::run_snapshot_task(st, runtime),
+        // CodeArts 官方用量数据同步（每日拉官网用量明细落库，积分看板官方源数据源；
+        // 空池空转，全失败返 Err 冷却重试）
+        "codearts-usage-sync" => super::codearts_usage::run_usage_sync_task(st),
+        // CodeArts OAuth 凭证 6h 兜底刷新（与 CLI 同款；跨进程锁防 refresh_token 争抢，
+        // 暂态失败返 Err 交调度器 30 分钟冷却重试，永久失败落 needs_relogin 徽标）
+        "codearts-refresh" => super::codearts_refresh::run_task(st),
         // Qoder Token 定时刷新：与 `--task-run qoder-refresh` 同款（6h 周期，lazy 7h 惰性门；
         // 有账号刷新失败时返 Err，交由调度器 30 分钟冷却重试）
         "qoder-refresh" => super::qoder_refresh::run_task(st),
@@ -859,6 +1195,9 @@ fn run_task(
         // Qoder 模型目录同步：与 `--task-run qoder-catalog-sync` 同款（真签名拉
         // model/list → adopt_remote；空池/无凭证空转，网络失败返 Err 冷却重试）
         "qoder-catalog-sync" => super::qoder_catalog::run_task(st),
+        // CodeArts 模型目录同步：签名 GET /v1/model/builtin → 原子替换 kv 缓存
+        //（空池/无凭证空转，网络失败返 Err 冷却重试）
+        "codearts-catalog-sync" => super::codearts_catalog::run_task(st),
         // Buddy 国际版凭证兜底续期（lazy 48h）：无临期账号空转，全失败返 Err 冷却重试
         "buddy-ai-renew" => crate::commands::workbuddy::buddy_ai_renew_task(st),
         // Buddy 国际版积分数据同步（get-user-resource 全池取数 → 池回写 + 快照）：
@@ -929,8 +1268,46 @@ fn run_task(
         // 豆包额度数据同步：同 run_batch（quota + detail 探针 → 池回写）；
         // 页面读本地池，远端刷新收敛到本任务（2026-10-28 性能专项）
         "doubao-sync" => super::doubao_quota::run_batch(st),
-        // 豆包每日签到：与 `--task-run doubao-checkin` 同款（空池跳过不计失败）
-        "doubao-checkin" => super::doubao_checkin::run_batch(st, app),
+        // 豆包每日签到：与 `--task-run doubao-checkin` 同款（空池跳过不计失败）；
+        // 随机签到模式按「已到期 && 今日未终态」过滤账号后只跑到期子集
+        "doubao-checkin" => {
+            let mut uids_filter: Option<Vec<String>> = None;
+            let mut random_pending = 0usize;
+            if crate::tasks::random_checkin::random_enabled(st, "doubao-checkin") {
+                let pool: Value =
+                    serde_json::to_value(crate::commands::doubao::load_pool(st)).unwrap_or(json!({}));
+                let all_uids: Vec<String> = pool
+                    .get("accounts")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .map(|x| x.get("user_id").and_then(Value::as_str).unwrap_or("").to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                // 审查修复：空池/池读取失败（all_uids 空）不过滤、全量轮次 fail-open
+                //（run_batch 内部空池 skipped_empty_pool 豁免不 mark_run；skip_payload
+                // (all_done) 会 mark_run 误关当日）
+                if !all_uids.is_empty() {
+                    let plan = crate::tasks::random_checkin::filter_due(
+                        st,
+                        crate::tasks::random_checkin::PLAT_DOUBAO,
+                        &all_uids,
+                        true,
+                    );
+                    if plan.due.is_empty() {
+                        return Ok(crate::tasks::random_checkin::skip_payload("豆包", &plan));
+                    }
+                    random_pending = plan.pending;
+                    uids_filter = Some(plan.due);
+                }
+            }
+            let mut done = super::doubao_checkin::run_batch(st, app, uids_filter)?;
+            // 随机模式仍有未到期账号 → skipped_pending_random（tick 不 mark_run、静默）
+            attach_random_pending(&mut done, random_pending, "豆包");
+            Ok(done)
+        }
         // WorkBuddy 积分与 Token 数据同步（看板定时同步）：积分 fresh 拉取+池回写+快照为主目标
         // （空池自然空转不报错）；顺带 Token 统计重扫（本地增量缓存）与官方请求用量刷新——
         // 统计尽力而为不上抛（页面打开时本就有各自缓存/降级链路）；用量刷全账号聚合缓存
@@ -1194,14 +1571,42 @@ fn write_entry(st: &AppState, key: &str, entry: Value) {
 }
 
 /// 定时任务完成推送（issue #222）白名单：仅奖励型任务（漏跑=丢收益的签到/成长）。
-/// Daily 语义 mark_run 关闭当日重复触发，保证每任务至多推送 1 次/日（全开 ≤6 条）；
+/// Daily 语义 mark_run 关闭当日重复触发，保证每任务至多推送 1 次/日（全开 ≤7 条）；
 /// 恒开的快照/续期/同步类任务频率高（credits 类默认每 2h、续期每 6h）且无用户
 /// 可操作收益，成功推送纯噪声且挤占渠道免费额度（Server酱 每日 5 条），不推。
 fn success_pushable(task_key: &str) -> bool {
     matches!(
         task_key,
-        "trae-checkin" | "wb-checkin" | "qoder-checkin" | "buddy-ai-checkin" | "doubao-checkin" | "wb-growth"
+        "trae-checkin" | "wb-checkin" | "qoder-checkin" | "buddy-ai-checkin" | "doubao-checkin" | "codearts-checkin" | "wb-growth"
     )
+}
+
+/// 空 uid 导入缺陷日志按日去重（审查修复）：trae-checkin 每 30 分钟一 tick 都会
+/// 走到该分支，不 dedup 会刷屏；每日首见落一行
+fn log_empty_uid_defect_daily(st: &AppState, msg: &str) {
+    static LAST: std::sync::Mutex<Option<(String,)>> = std::sync::Mutex::new(None);
+    let today = crate::checkin_results::today_key();
+    let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if g.as_ref().map(|(d,)| d.as_str()) != Some(today.as_str()) {
+        *g = Some((today,));
+        fs_utils::app_log(&st.data_dir, msg);
+    }
+}
+
+/// 随机签到模式（tasks/random_checkin.rs）：轮次完成后仍有未到期账号 →
+/// 附加 skipped_pending_random（tick 据此不 mark_run、静默，下一 tick 继续
+/// 处理后续时段账号）；pending=0 不动载荷（最后一轮正常 mark_run 关闭当日）
+fn attach_random_pending(v: &mut Value, pending: usize, label: &str) {
+    if pending == 0 {
+        return;
+    }
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("skipped_pending_random".to_string(), json!(true));
+        obj.insert(
+            "skipped".to_string(),
+            json!(format!("{label}随机签到：到期账号已处理，{pending} 个账号未到随机时刻")),
+        );
+    }
 }
 
 /// 结果 JSON → 单行摘要（签到/打卡轮次取 ok/already/failed 计数，其余截断展示；
@@ -1290,6 +1695,7 @@ mod tests {
             data_dir: dir,
             jwt_refresh_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             qoder_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            codearts_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             wb_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             buddy_ai_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             doubao_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
@@ -1378,6 +1784,19 @@ mod tests {
         assert!(!enabled(&st, "wb-growth"));
     }
 
+    /// 夜间重任务窗口错峰（卡死修复）：23:30–23:55 用 NIGHT_STAGGER_SECS，
+    /// 其余时段用 TICK_STAGGER_SECS。边界取左闭右开（23:55 起恢复正常间隔）。
+    #[test]
+    fn stagger_secs_night_window() {
+        assert_eq!(stagger_secs("23:29"), TICK_STAGGER_SECS);
+        assert_eq!(stagger_secs("23:30"), NIGHT_STAGGER_SECS);
+        assert_eq!(stagger_secs("23:45"), NIGHT_STAGGER_SECS);
+        assert_eq!(stagger_secs("23:54"), NIGHT_STAGGER_SECS);
+        assert_eq!(stagger_secs("23:55"), TICK_STAGGER_SECS);
+        assert_eq!(stagger_secs("00:05"), TICK_STAGGER_SECS);
+        assert_eq!(stagger_secs("09:00"), TICK_STAGGER_SECS);
+    }
+
     /// Qoder 会话流水定时合并：默认开 + 每 6 小时（compact 档，hhmm 不参与判定）；
     /// 显式关闭后 Skip
     #[test]
@@ -1418,6 +1837,24 @@ mod tests {
         assert!(matches!(sched_plan(&st, quota()), SchedPlan::Skip));
     }
 
+    /// Trae 签到开关（issue #255）：无 kv 回填链路默认开；显式关闭后 enabled=false
+    /// 且计划 Skip（CLI 计划任务 run_cli_task 同源判定，本用例守住调度器侧）
+    #[test]
+    fn trae_checkin_enabled_default_on_and_disabled_skips() {
+        let st = temp_state("trae_sw");
+        assert!(enabled(&st, "trae-checkin"), "Trae 签到调度默认启用");
+        let task = || TASKS.iter().find(|t| t.key == "trae-checkin").unwrap();
+        assert!(matches!(sched_plan(&st, task()), SchedPlan::Daily(_)));
+        crate::store::db(&st.data_dir)
+            .kv_set("app_settings", &json!({ "trae_checkin_enabled": false }))
+            .unwrap();
+        assert!(!enabled(&st, "trae-checkin"));
+        assert!(matches!(sched_plan(&st, task()), SchedPlan::Skip));
+        // 用户显式关闭后 hhmm 保持非空（"09:00"），零值回填不会重新打开开关
+        let s = st.settings();
+        assert!(!s.trae_checkin_enabled && s.trae_checkin_hhmm == "09:00");
+    }
+
     /// 豆包保活前置检查（issue #147）：空账号池 → 返回跳过原因，不触发六级 exe 发现
     #[test]
     fn doubao_keepalive_skip_reason_empty_pool() {
@@ -1426,6 +1863,80 @@ mod tests {
             crate::tasks::doubao_keepalive_skip_reason(&st).as_deref(),
             Some("无豆包账号")
         );
+    }
+
+    /// CodeArts 官方用量同步调度计划：默认 daily 23:50；模式存 codearts_settings——
+    /// off 关闭 / every_hours 每 N 小时 / daily 时刻可改；非法模式回退 every_hours
+    #[test]
+    fn codearts_usage_sync_plan() {
+        let st = temp_state("ca_usage");
+        let t = || TASKS.iter().find(|t| t.key == "codearts-usage-sync").unwrap();
+        let set = |v: Value| {
+            crate::store::db(&st.data_dir).kv_set("codearts_settings", &v).unwrap();
+        };
+        // 默认（无 kv）：daily 模式，时刻取任务默认 23:50
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::Daily(hhmm) if hhmm == "23:50"));
+        assert!(enabled(&st, "codearts-usage-sync"));
+        // off → Skip 且 enabled=false
+        set(json!({ "usage_sync_mode": "off" }));
+        assert!(!enabled(&st, "codearts-usage-sync"));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::Skip));
+        // every_hours 每 2 小时（默认间隔，本任务未提供 hours 配置）；非法模式回退 every_hours
+        set(json!({ "usage_sync_mode": "every_hours", "usage_sync_hhmm": "09:00" }));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::EveryHours(2)));
+        set(json!({ "usage_sync_mode": "weekly" }));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::EveryHours(2)));
+        // daily 时刻可改；非法时刻回退任务默认
+        set(json!({ "usage_sync_mode": "daily", "usage_sync_hhmm": "06:30" }));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::Daily(hhmm) if hhmm == "06:30"));
+        set(json!({ "usage_sync_mode": "daily", "usage_sync_hhmm": "99:99" }));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::Daily(hhmm) if hhmm == "23:50"));
+    }
+
+    /// CodeArts 凭证续期开关（codearts_settings.token_renew_enabled）：默认开；
+    /// 显式关闭后 Skip 且 enabled=false
+    #[test]
+    fn codearts_refresh_plan() {
+        let st = temp_state("ca_refresh");
+        let t = || TASKS.iter().find(|t| t.key == "codearts-refresh").unwrap();
+        // 默认间隔 1h（issue #236：STS 有效期约 2h，1h 保证过期前必被 tick 覆盖）
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::EveryHours(1)));
+        assert!(enabled(&st, "codearts-refresh"));
+        crate::store::db(&st.data_dir)
+            .kv_set("codearts_settings", &json!({ "token_renew_enabled": false }))
+            .unwrap();
+        assert!(!enabled(&st, "codearts-refresh"));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::Skip));
+    }
+
+    /// CodeArts 续期调度间隔可配（issue #236）：codearts_settings.token_renew_interval_hours
+    /// 默认 1h（STS 有效期约 2h）；非法值 clamp 回 1..=6，且只影响 codearts-refresh，
+    /// 不波及同 kind 的 qoder-refresh（仍固定 6h）
+    #[test]
+    fn codearts_refresh_interval_configurable() {
+        let st = temp_state("ca_refresh_iv");
+        let t = || TASKS.iter().find(|t| t.key == "codearts-refresh").unwrap();
+        let qoder = || TASKS.iter().find(|t| t.key == "qoder-refresh").unwrap();
+        let set = |v: Value| {
+            crate::store::db(&st.data_dir).kv_set("codearts_settings", &v).unwrap();
+        };
+        // 默认 1 小时
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::EveryHours(1)));
+        // 合法值生效（6 = 旧行为上限）
+        set(json!({ "token_renew_interval_hours": 6 }));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::EveryHours(6)));
+        // 越界 clamp（0 → 1；99 → 6）
+        set(json!({ "token_renew_interval_hours": 0 }));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::EveryHours(1)));
+        set(json!({ "token_renew_interval_hours": 99 }));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::EveryHours(6)));
+        // 隔离性：qoder-refresh 不受 codearts_settings 影响——app_settings 显式开启
+        // qoder 开关后，其计划恒走 kind "refresh" 固定 6h（codearts 专属间隔分支只
+        // 命中 t.key == "codearts-refresh"）
+        crate::store::db(&st.data_dir)
+            .kv_set("app_settings", &json!({ "qoder_token_renew_enabled": true }))
+            .unwrap();
+        assert!(matches!(sched_plan(&st, qoder()), SchedPlan::EveryHours(6)));
     }
 
     /// 豆包额度巡检空池跳过（issue #147）：`{"ok":true,"skipped":...}` 惯例，不返 Err
@@ -1515,8 +2026,9 @@ mod tests {
         assert!(matches!(sched_plan(&st, trae_models()), SchedPlan::Skip));
     }
 
-    /// 看板联动平台映射（issue #61 + 审查修复）：四个看板数据任务分别 emit
-    /// buddy/trae/qoder/buddy-ai；凭证刷新与签到类任务不属于看板数据同步，不得误 emit
+    /// 看板联动平台映射（issue #61 + 审查修复）：各看板数据任务分别 emit
+    /// buddy/trae/qoder/buddy-ai/codearts；凭证刷新与签到类任务不属于看板数据
+    /// 同步，不得误 emit
     #[test]
     fn board_platform_maps_board_tasks_only() {
         assert_eq!(board_platform("wb-credits-snapshot"), Some("buddy"));
@@ -1524,10 +2036,14 @@ mod tests {
         assert_eq!(board_platform("trae-usage-sync"), Some("trae"));
         assert_eq!(board_platform("qoder-credits-snapshot"), Some("qoder"));
         assert_eq!(board_platform("buddy-ai-credits-sync"), Some("buddy-ai"));
+        assert_eq!(board_platform("codearts-credits-snapshot"), Some("codearts"));
+        assert_eq!(board_platform("codearts-usage-sync"), Some("codearts"));
         assert_eq!(board_platform("qoder-refresh"), None);
         assert_eq!(board_platform("qoder-checkin"), None);
         assert_eq!(board_platform("buddy-ai-checkin"), None);
         assert_eq!(board_platform("buddy-ai-renew"), None);
+        assert_eq!(board_platform("codearts-refresh"), None);
+        assert_eq!(board_platform("codearts-checkin"), None);
     }
 
     /// 失败退避（issue #66 健壮性④）：无记录/首败 30 分钟起步，连续失败 ×2

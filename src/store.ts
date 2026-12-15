@@ -19,6 +19,8 @@ import type {
   ProxyStatus,
   QoderCheckinDone,
   QoderCheckinLine,
+  CodeartsCheckinDone,
+  CodeartsCheckinLine,
   Settings,
   ViewKey,
   AppKey,
@@ -61,6 +63,13 @@ export interface QoderCheckinState {
   doneRev: number;
 }
 
+/** CodeArts 签到进行态（与 QoderCheckinState 同构：store 单例持有，事件监听在
+ *  store 层注册，页面切走/卸载不丢事件；调度器后台触发亦不丢） */
+export type CodeartsCheckinState = Omit<QoderCheckinState, 'lines' | 'done'> & {
+  lines: CodeartsCheckinLine[];
+  done: CodeartsCheckinDone | null;
+};
+
 export interface LogQuery {
   logType?: string;
   date?: string;
@@ -99,6 +108,8 @@ interface AppState {
   checkin: CheckinState;
   /** Qoder 签到进行态（疑点⑦：store 单例持有，页面切走不丢事件） */
   qoderCheckin: QoderCheckinState;
+  /** CodeArts 签到进行态（store 单例持有，页面切走不丢事件） */
+  codeartsCheckin: CodeartsCheckinState;
   toasts: Toast[];
   profiles: ProfileInfo[];
   profileProgress: string[];
@@ -121,6 +132,10 @@ interface AppState {
   applyQoderCheckinLine: (line: string) => void;
   /** 发起 Qoder 签到（连点自守；失败置回 running 并 toast） */
   startQoderCheckin: () => Promise<void>;
+  /** CodeArts 签到 NDJSON 进度归约（start/done/逐账号行/exit） */
+  applyCodeartsCheckinLine: (line: string) => void;
+  /** 发起 CodeArts 签到（连点自守；失败置回 running 并 toast） */
+  startCodeartsCheckin: (opts?: { user_ids?: string[]; skip_checked_in?: boolean }) => Promise<void>;
 
   refreshEnv: () => Promise<void>;
   refreshCert: () => Promise<void>;
@@ -221,6 +236,7 @@ function defaultSettings(): Settings {
     // 豆包每日签到（landing/checkin）：调度开关默认开、默认 09:15 错峰 quota 09:30
     doubao_checkin_enabled: true,
     doubao_checkin_hhmm: '09:15',
+    doubao_checkin_random: false,
     // 豆包 probe 自动保活（方案 A，默认开）：签到前 probe 缺失/过期自动抓包对齐
     doubao_probe_auto_keepalive: true,
     // 保活单账号等待抓包秒数（null = 默认 75；后端读取侧 clamp 1..=600）
@@ -239,8 +255,10 @@ function defaultSettings(): Settings {
     api_default_model: 'deepseek-v4-flash',
     // F-74：切换时自动迁移会话——默认关（旧行为保持"只切登录态，不写会话"）
     buddy_switch_migrate_chats: false,
-    // Trae 每日签到调度时刻（环境配置页可改，默认 09:00；schtasks 注册时间复用该值）
+    // Trae 每日签到调度（环境配置页可改，默认开；schtasks 注册时间复用 hhmm 值）
+    trae_checkin_enabled: true,
     trae_checkin_hhmm: '09:00',
+    trae_checkin_random: false,
     // 签到多账号间隔秒（默认 3s，防上游频控；0=关闭；Trae/Buddy/Qoder 各自环境配置页可改，Buddy 签到与成长共用）
     trae_checkin_gap_secs: 3,
     wb_checkin_gap_secs: 3,
@@ -253,6 +271,7 @@ function defaultSettings(): Settings {
     wb_growth_hhmm: '09:00',
     // WorkBuddy 每日签到调度时刻（任务配置页可改，默认 09:10）
     wb_checkin_hhmm: '09:10',
+    wb_checkin_random: false,
     // 积分/Token 同步：Buddy 与 Trae 默认每 2 小时（issue #82 会话明细定时落盘），
     // 间隔可在环境配置页手工设置；daily 模式时刻 23:30 / 23:40；模型同步默认开（05:45 / 05:40）
     wb_credits_sync_mode: 'every_hours',
@@ -267,6 +286,9 @@ function defaultSettings(): Settings {
     qoder_catalog_sync_hhmm: '05:50',
     trae_models_sync_enabled: true,
     trae_models_sync_hhmm: '05:40',
+    // CodeArts 模型目录每日同步（CodeArts 资源调度页可改；05:58 错峰其余目录任务）
+    codearts_catalog_sync_enabled: true,
+    codearts_catalog_sync_hhmm: '05:58',
     // 通知渠道（F-19，Trae/Buddy 全平台共用）：总开关与事件通知默认开，渠道留空 = 关闭
     notify_enabled: true,
     notify_on_checkin: true,
@@ -287,9 +309,12 @@ function defaultSettings(): Settings {
     // 侧边栏应用显示顺序：空 = 内置默认顺序（APP_TABS 声明序），拖拽排序后写入
     app_order: [],
     buddy_ai_visible: false,
+    // CodeArts（华为云码道）默认不展示（与 buddy-ai 同构的独立 opt-in 开关）
+    codearts_visible: false,
     // buddy-ai 每日活跃打卡（阶段 3b）：调度开关默认关（显式开启制）、时刻 09:20、间隔 3s
     buddy_ai_checkin_enabled: false,
     buddy_ai_checkin_hhmm: '09:20',
+    buddy_ai_checkin_random: false,
     buddy_ai_checkin_gap_secs: 3,
     // buddy-ai 定时同步/续期（2026-10-16 六页对齐批 3）：默认开，时刻错峰
     buddy_ai_renew_enabled: true,
@@ -380,6 +405,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   deviceResetActive: false,
   checkin: { active: false, total: 0, index: 0, results: [], done: null, retry: null },
   qoderCheckin: { running: false, lines: [], done: null, doneRev: 0 },
+  codeartsCheckin: { running: false, lines: [], done: null, doneRev: 0 },
   toasts: [],
   profiles: [],
   profileProgress: [],
@@ -407,6 +433,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       },
       onCheckinProgress: (e) => get().applyCheckinEvent(e),
       onQoderCheckinProgress: (line) => get().applyQoderCheckinLine(line),
+      onCodeartsCheckinProgress: (line) => get().applyCodeartsCheckinLine(line),
       onSwitchProgress: (line) =>
         set((s) => ({ switchProgress: [...s.switchProgress.slice(-49), line] })),
       // D2：订阅后端 switch-done，给用户明确的切换完成/失败信号
@@ -806,6 +833,93 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
+  applyCodeartsCheckinLine: (line) => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object') return;
+    const ev = parsed as Record<string, unknown>;
+    const num = (v: unknown) => (typeof v === 'number' && isFinite(v) ? v : 0);
+    if (ev.type === 'start') {
+      set((s) => ({ codeartsCheckin: { ...s.codeartsCheckin, running: true, lines: [], done: null } }));
+      return;
+    }
+    if (ev.type === 'done') {
+      if (ev.skipped_busy === true) {
+        set((s) => ({ codeartsCheckin: { ...s.codeartsCheckin, running: false, done: null } }));
+        get().pushToast('warn', '另一进程正在执行 CodeArts 签到，本轮已跳过');
+        return;
+      }
+      const done: CodeartsCheckinDone = {
+        ok: num(ev.ok),
+        already: num(ev.already),
+        failed: num(ev.failed),
+        empty: num(ev.failed_empty_campaigns),
+        blocked: num(ev.failed_blocked),
+      };
+      set((s) => ({
+        codeartsCheckin: {
+          ...s.codeartsCheckin,
+          running: false,
+          done,
+          doneRev: s.codeartsCheckin.doneRev + 1,
+        },
+      }));
+      // 后端 failed 计数含「无签到任务」（failed_empty_campaigns，scheduler
+      // 重试判定同样扣减该值），确定性空任务不是失败：完成口径按扣除后呈现，
+      // 全为空任务时走中性 success 而非 warn（对齐 Qoder skipped 口径）
+      const realFailed = done.failed - done.empty;
+      const parts = [`成功 ${done.ok}`, `已签 ${done.already}`];
+      if (done.empty > 0) parts.push(`无任务 ${done.empty}`);
+      if (realFailed > 0) parts.push(`失败 ${realFailed}`);
+      get().pushToast(
+        realFailed > 0 ? 'warn' : 'success',
+        `CodeArts 签到完成：${parts.join('，')}`,
+      );
+      return;
+    }
+    if (ev.type === 'exit') {
+      set((s) => ({ codeartsCheckin: { ...s.codeartsCheckin, running: false } }));
+      return;
+    }
+    if (typeof ev.index === 'number' && ev.index > 0) {
+      const i = ev.index;
+      const raw = ev.reward;
+      const reward =
+        typeof raw === 'number' && isFinite(raw)
+          ? raw
+          : typeof raw === 'string' && raw.trim() !== '' && !isNaN(Number(raw))
+            ? Number(raw)
+            : undefined;
+      set((s) => {
+        const lines = s.codeartsCheckin.lines.slice();
+        lines[i - 1] = {
+          index: i,
+          user_id: String(ev.user_id ?? ''),
+          name: String(ev.name ?? ''),
+          status: (ev.status as CodeartsCheckinLine['status']) ?? 'fail',
+          message: ev.message != null ? String(ev.message) : undefined,
+          reward,
+        };
+        return { codeartsCheckin: { ...s.codeartsCheckin, lines } };
+      });
+    }
+  },
+
+  startCodeartsCheckin: async (opts) => {
+    if (get().codeartsCheckin.running) return; // 连点自守（后端轮次锁仍兜底）
+    set((s) => ({ codeartsCheckin: { ...s.codeartsCheckin, running: true, lines: [], done: null } }));
+    try {
+      await api.codearts.checkinStart(opts ?? { skip_checked_in: true });
+    } catch (err) {
+      set((s) => ({ codeartsCheckin: { ...s.codeartsCheckin, running: false } }));
+      get().pushToast('error', `发起签到失败：${String(err)}`);
+    }
+  },
+
   refreshEnv: async () => {
     try {
       const env = await api.env.check();
@@ -862,9 +976,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       const validNotify = ['toast', 'system', 'both', 'none'];
       if (!validNotify.includes(settings.notify)) settings.notify = 'toast';
       // 侧边栏应用显示兜底：旧版本配置缺字段/脏值归一，固定应用非法回退 trae 且强制可见；
-      // buddy-ai（国际版）不参与固定应用（脏值回退 trae，与后端 state.rs 归一口径一致）
-      // 审查修复（L33）：hidden_apps 白名单对齐后端 state.rs 口径——仅 4 键且不含
-      // buddy-ai（其可见性走独立 opt-in buddy_ai_visible，不进隐藏列表）
+      // buddy-ai / codearts（opt-in 应用）不参与固定应用、不进隐藏列表（可见性走独立开关，
+      // 与后端 state.rs 归一口径一致）
       const validApps: AppKey[] = ['trae', 'buddy', 'qoder', 'doubao'];
       const pinnableApps: AppKey[] = ['trae', 'buddy', 'qoder', 'doubao'];
       if (!pinnableApps.includes(settings.pinned_app as AppKey)) settings.pinned_app = 'trae';
@@ -873,6 +986,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       );
       // BuddyAI 显示开关缺省归一为 false（默认不展示）
       settings.buddy_ai_visible = settings.buddy_ai_visible === true;
+      // CodeArts 显示开关缺省归一为 false（默认不展示，与 buddy-ai 同口径）
+      settings.codearts_visible = settings.codearts_visible === true;
       // buddy-ai 打卡配置归一（开关默认关；时刻零值回填 09:20，与后端 state.rs 同口径）
       settings.buddy_ai_checkin_enabled = settings.buddy_ai_checkin_enabled === true;
       if (!settings.buddy_ai_checkin_hhmm?.trim()) settings.buddy_ai_checkin_hhmm = '09:20';
@@ -896,7 +1011,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       // 审查 #7 修复：图标白名单对齐后端 state.rs 口径含 buddy-ai（应用显示面板行首
       // 入口放行自定义图标；原沿用 hidden_apps 的 validApps 缺 buddy-ai，每次刷新
       // 都把 buddy-ai 自定义图标清除并随 saveSettings 写回丢失）
-      const iconApps: AppKey[] = ['trae', 'buddy', 'qoder', 'doubao', 'buddy-ai'];
+      const iconApps: AppKey[] = ['trae', 'buddy', 'qoder', 'codearts', 'doubao', 'buddy-ai'];
       const cleanIcons: Partial<Record<AppKey, string>> = {};
       for (const [k, v] of Object.entries(settings.app_icons ?? {})) {
         if (iconApps.includes(k as AppKey) && typeof v === 'string' && v.trim()) {

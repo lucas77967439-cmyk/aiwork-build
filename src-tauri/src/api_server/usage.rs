@@ -122,6 +122,16 @@ pub struct DayStats {
     /// 等别名宽口径提取；上游未下发不入账，与 credits「不得伪造」口径一致）
     #[serde(default)]
     pub cached_tokens: u64,
+    /// 缓存回查 tokens 累计（issue #251）：get_session_usage 账单按 session 差值
+    /// 对账的独立维度——Trae 上游 SSE 缓存字段恒 0（#169），转发口径 cached_tokens
+    /// 无法反映真实命中；本维度不与 cached_tokens 混算（防双计减半）
+    #[serde(default)]
+    pub reconciled_cached_tokens: u64,
+    /// 缓存回查 input tokens 累计（issue #251）：与 reconciled_cached_tokens 同一
+    /// 账单快照的 input 差值，构成回查口径命中率 Δcache/Δinput 的同源分母
+    /// （不借用 SSE prompt_tokens，口径不同源不混算）
+    #[serde(default)]
+    pub reconciled_input_tokens: u64,
     /// 累计耗时（毫秒），用于计算平均耗时
     #[serde(default)]
     pub duration_ms_total: u64,
@@ -227,6 +237,13 @@ impl DayStats {
     pub fn record_cached(&mut self, cached: u64) {
         self.cached_tokens = self.cached_tokens.saturating_add(cached);
     }
+
+    /// 记录一次缓存回查 tokens 测量（issue #251 独立维度，0 值不入账）：
+    /// input 与 cache 为同一账单快照的差值对（回查口径命中率分子/分母）
+    pub fn record_reconciled(&mut self, input: u64, cached: u64) {
+        self.reconciled_input_tokens = self.reconciled_input_tokens.saturating_add(input);
+        self.reconciled_cached_tokens = self.reconciled_cached_tokens.saturating_add(cached);
+    }
 }
 
 /// 用量分桶（资源池维度分账）：Trae = Trae 模型请求；Wb = WB 上游请求；
@@ -239,6 +256,7 @@ pub enum UsageBucket {
     Custom,
     Qoder,
     BuddyAi,
+    CodeArts,
 }
 
 /// 用量数据根结构：日期 → 单日统计。
@@ -257,6 +275,9 @@ pub struct UsageFile {
     pub qoder_days: HashMap<String, DayStats>,
     #[serde(default)]
     pub buddy_ai_days: HashMap<String, DayStats>,
+    /// CodeArts 上游请求（codearts 独立池分账）
+    #[serde(default)]
+    pub codearts_days: HashMap<String, DayStats>,
 }
 
 impl UsageFile {
@@ -267,6 +288,7 @@ impl UsageFile {
             UsageBucket::Custom => &mut self.custom_days,
             UsageBucket::Qoder => &mut self.qoder_days,
             UsageBucket::BuddyAi => &mut self.buddy_ai_days,
+            UsageBucket::CodeArts => &mut self.codearts_days,
         }
     }
 
@@ -278,6 +300,7 @@ impl UsageFile {
             UsageBucket::Custom => &self.custom_days,
             UsageBucket::Qoder => &self.qoder_days,
             UsageBucket::BuddyAi => &self.buddy_ai_days,
+            UsageBucket::CodeArts => &self.codearts_days,
         };
         b.get(day)
     }
@@ -408,11 +431,21 @@ impl UsageFile {
             .record_cached(cached);
     }
 
+    /// 按桶记录一次缓存回查 tokens 测量到指定日期 entry（issue #251：
+    /// DayStats.reconciled_cached_tokens / reconciled_input_tokens 维度旁路入口；
+    /// 调用方定日语义对齐 record_cached_in）
+    pub fn record_reconciled_in(&mut self, bucket: UsageBucket, day: &str, input: u64, cached: u64) {
+        self.bucket_mut(bucket)
+            .entry(day.to_string())
+            .or_default()
+            .record_reconciled(input, cached);
+    }
+
     /// 裁剪保留期之外的历史日期（各桶同规则）
     pub fn trim(&mut self, keep_days: i64) {
         let cutoff = chrono::Local::now().date_naive() - chrono::Duration::days(keep_days);
         let cutoff_str = cutoff.format("%Y-%m-%d").to_string();
-        for bucket in [&mut self.days, &mut self.wb_days, &mut self.custom_days, &mut self.qoder_days, &mut self.buddy_ai_days] {
+        for bucket in [&mut self.days, &mut self.wb_days, &mut self.custom_days, &mut self.qoder_days, &mut self.buddy_ai_days, &mut self.codearts_days] {
             bucket.retain(|d, _| d.as_str() >= cutoff_str.as_str());
         }
     }
@@ -428,6 +461,7 @@ impl UsageFile {
             UsageBucket::Custom => &self.custom_days,
             UsageBucket::Qoder => &self.qoder_days,
             UsageBucket::BuddyAi => &self.buddy_ai_days,
+            UsageBucket::CodeArts => &self.codearts_days,
         };
         // 窗口含今日：days=7 → 今日与此前 6 个日历天（字符串比较口径对齐 trim）
         let cutoff = (chrono::Local::now().date_naive()
@@ -474,6 +508,15 @@ impl QoderSessionCtx {
     }
 }
 
+/// CodeArts 请求级会话上下文（codearts_sessions 流水行）。
+/// request_id 为幂等键（uuid 占位）；ts = Unix 秒；preview = 末条 user 消息截断。
+pub struct CodeartsSessionCtx {
+    pub request_id: String,
+    pub session_id: String,
+    pub ts: i64,
+    pub preview: String,
+}
+
 /// Custom 网关请求级会话上下文（issue #149 P2：custom_sessions 流水行）。
 /// request_id 由记账入口内部生成 uuid（custom 上游无信封可取，纯 INSERT 无幂等诉求）；
 /// session_id = conversation_key（前 2 条消息指纹，"cv|" 前缀，跨轮稳定）；
@@ -498,6 +541,8 @@ pub fn load(data_dir: &Path) -> UsageFile {
     let _ = crate::store::docs::qoder_sessions_prune(&crate::store::db(data_dir), RETENTION_DAYS);
     // issue #149 P2：Custom 会话流水同口径保留期裁剪（启动一次）
     let _ = crate::store::docs::custom_sessions_prune(&crate::store::db(data_dir), RETENTION_DAYS);
+    // 阶段2：CodeArts 会话流水同口径保留期裁剪（启动一次）
+    let _ = crate::store::docs::codearts_sessions_prune(&crate::store::db(data_dir), RETENTION_DAYS);
     f
 }
 
@@ -515,6 +560,7 @@ pub fn save_day(data_dir: &Path, bucket: UsageBucket, day: &str, stats: &DayStat
         UsageBucket::Custom => "custom",
         UsageBucket::Qoder => "qoder",
         UsageBucket::BuddyAi => "buddy-ai",
+        UsageBucket::CodeArts => "codearts",
     };
     crate::store::docs::api_usage_upsert_day(&crate::store::db(data_dir), b, day, &text).is_ok()
 }
@@ -583,6 +629,10 @@ pub struct UsageDayView {
     pub completion_tokens: u64,
     /// 缓存读 tokens 累计（M4 审查修复：上游未下发时为 0）
     pub cached_tokens: u64,
+    /// 缓存回查 tokens 累计（issue #251：get_session_usage 账单差值对账，独立维度）
+    pub reconciled_cached_tokens: u64,
+    /// 缓存回查 input tokens 累计（issue #251：与上者同源差值对，回查口径命中率分母）
+    pub reconciled_input_tokens: u64,
     /// 网关测量的累计消耗积分（issue #82 T2：仅 Qoder 桶非零）
     pub credits: f64,
     /// 上游计费原值（original_credits，峰谷折扣前）
@@ -660,6 +710,8 @@ impl UsageDayView {
             prompt_tokens: d.prompt_tokens,
             completion_tokens: d.completion_tokens,
             cached_tokens: d.cached_tokens,
+            reconciled_cached_tokens: d.reconciled_cached_tokens,
+            reconciled_input_tokens: d.reconciled_input_tokens,
             credits: d.credits,
             original_credits: d.original_credits,
             avg_duration_ms: if d.total.requests > 0 {
@@ -847,6 +899,27 @@ mod tests {
         f.custom_days.insert(old, DayStats::default());
         f.trim(RETENTION_DAYS);
         assert_eq!(f.custom_days.len(), 1);
+    }
+
+    #[test]
+    fn reconciled_cached_tokens_independent_dimension() {
+        // issue #251：回查维度独立入账 + 0 值不入账 + 视图投影
+        let mut f = UsageFile::default();
+        let today = today_key();
+        f.record_reconciled_in(UsageBucket::Trae, &today, 1846, 1800);
+        f.record_reconciled_in(UsageBucket::Trae, &today, 0, 0); // 0 值不入账（判据 7）
+        f.record_reconciled_in(UsageBucket::Trae, &today, 200, 200);
+        let d = f.days.get(&today).expect("当日统计应存在");
+        assert_eq!(d.reconciled_cached_tokens, 2000);
+        assert_eq!(d.reconciled_input_tokens, 2046, "input 差值同源入账（回查口径分母）");
+        assert_eq!(d.cached_tokens, 0, "回查维度不得混入 SSE 转发口径");
+        // serde 兼容：旧文件无该字段 default 0
+        let legacy: DayStats = serde_json::from_str("{\"total\":{\"requests\":3}}").unwrap();
+        assert_eq!(legacy.reconciled_cached_tokens, 0);
+        assert_eq!(legacy.reconciled_input_tokens, 0);
+        let view = UsageDayView::from_day(&today, d);
+        assert_eq!(view.reconciled_cached_tokens, 2000);
+        assert_eq!(view.reconciled_input_tokens, 2046);
     }
 
     #[test]

@@ -19,9 +19,10 @@ pub const INVITE_LINK: &str =
 
 #[tauri::command]
 pub fn device_reset(state: State<AppState>, user_id: String) -> Result<(), String> {
-    // SQLite 化（P3）：device_map.json → device_map 表
+    // SQLite 化（P3）：device_map.json → device_map 表（严格版：读失败上抛，
+    // 防空基线整表覆写丢失其余设备映射）
     let store = crate::store::db(&state.data_dir);
-    let mut map: DeviceMap = crate::store::docs::device_map_load(&store);
+    let mut map: DeviceMap = crate::store::docs::device_map_load_checked(&store)?;
     map.remove(&user_id);
     crate::store::docs::device_map_save(&store, &map)?;
     Ok(())
@@ -720,6 +721,35 @@ pub fn logs_clear(state: State<AppState>, log_type: String) -> Result<u32, Strin
         &format!("已清理日志: {log_type}（删除 {removed} 个文件）"),
     );
     Ok(removed)
+}
+
+// ---------------- 打开日志目录 ----------------
+
+/// 打开数据目录下的 logs 目录（app.log / proxy.log 等所在，issue #237 排障
+/// 取证：报告者反馈「data 文件夹的位置找了好久」，日志目录不再让用户手找）。
+/// logs 目录尚不存在（首次启动未落日志）时降级打开 data_dir 本身。
+/// 同步命令但仅 spawn 文件管理器（毫秒级），无阻塞网络 IO。
+#[tauri::command]
+pub fn open_log_dir(state: State<AppState>) -> Result<(), String> {
+    let logs = state.data_dir.join("logs");
+    let target = if logs.is_dir() {
+        logs
+    } else {
+        state.data_dir.clone()
+    };
+    // Windows 资源管理器；macOS Finder（desktop 端双平台）。目录不存在时上面
+    // 已降级为 data_dir，两者均存在性有保障
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut c = Command::new("open");
+        c.arg(&target);
+        c
+    } else {
+        let mut c = Command::new("explorer");
+        c.arg(&target);
+        c
+    };
+    cmd.spawn().map_err(|e| format!("打开日志目录失败: {e}"))?;
+    Ok(())
 }
 
 // ---------------- 设置 ----------------

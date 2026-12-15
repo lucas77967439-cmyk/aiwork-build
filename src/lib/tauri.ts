@@ -24,6 +24,19 @@ import type {
   CheckinTrendPoint,
   DeviceConflictGroup,
   CodeBuddyEnvCheck,
+  CodeartsAccountView,
+  CodeartsCheckinLine,
+  CodeartsCheckinRecord,
+  CodeartsCreditsSnapshot,
+  CodeartsCreditsResult,
+  CodeartsCreditsHistoryResult,
+  CodeartsSessionsResult,
+  CodeartsUsageDailyRow,
+  CodeartsUsageStatus,
+  CodeartsUsageSyncResult,
+  CodeartsImportPreview,
+  CodeartsImportReport,
+  CodeartsSettings,
   CreditRecord,
   CreditDetail,
   CreditsDailySnapshot,
@@ -239,7 +252,8 @@ export const api = {
     // issue #126：续期前置判活——JWT 服务端仍存活时 Err(出路指引)，判死/fail-open 时 Ok
     renewPreflight: (userId: string) =>
       invoke<void>('renew_jwt_preflight', { userId }),
-    exportRaw: () => invoke<Record<string, unknown>>('accounts_export_raw'),
+    /** ids 省略=全部；传入数组=仅导出指定 userId（空数组导出空账号列表） */
+    exportRaw: (ids?: string[]) => invoke<Record<string, unknown>>('accounts_export_raw', { ids: ids ?? null }),
     importAccounts: (content: string, only?: number[]) =>
       invoke<ImportReport>('accounts_import', { content, only }),
     // F-46：导入前预览（解析账号/分组、标记已存在，不写盘）
@@ -285,8 +299,18 @@ export const api = {
       invoke('group_update', { id, ...patch }),
     remove: (id: string) => invoke('group_delete', { id }),
     move: (userId: string, groupId: string | null) => invoke('group_move', { userId, groupId }),
-    /** 共享分组列表（三池成员并集；API Key 分组绑定等跨池消费方用） */
+    /** 共享分组列表（各池成员并集；API Key 分组绑定等跨池消费方用） */
     sharedList: () => invoke<GroupView[]>('shared_groups_list'),
+    sharedCreate: (name: string, color: string) =>
+      invoke<string>('shared_groups_create', { name, color }),
+    sharedUpdate: (id: string, patch: { name?: string; color?: string; order?: number }) =>
+      invoke('shared_groups_update', {
+        id,
+        name: patch.name ?? null,
+        color: patch.color ?? null,
+        order: patch.order ?? null,
+      }),
+    sharedRemove: (id: string) => invoke('shared_groups_delete', { id }),
   },
   tags: {
     /** 共享标签列表（uids 反查自 account_tags，跨池全局） */
@@ -332,6 +356,8 @@ export const api = {
       }),
     // T6：按类型清理日志文件（all 为全清），返回删除的文件数
     logsClear: (logType: string) => invoke<number>('logs_clear', { logType }),
+    /** 打开数据目录下的 logs 目录（app.log 等所在；目录未创建时打开数据目录） */
+    openLogDir: () => invoke('open_log_dir'),
     /** 待取启动通知（一次性；后端启动期消息如分组统一迁移结果，拉取后即清） */
     startupNoticeTake: () => invoke<string | null>('startup_notice_take'),
     /** TraeWork 合并迁移升级引导：有迁移报告且未关闭过 → 返回报告；否则 null */
@@ -542,10 +568,11 @@ export const api = {
         { days: days ?? null },
       ),
     /** 账号池导出（includeCredentials=true 时须提供 password：凭证以 AIWQENC1 信封加密写入导出文件，不回传明文） */
-    accountsExport: (includeCredentials?: boolean, password?: string) =>
+    accountsExport: (includeCredentials?: boolean, password?: string, ids?: string[]) =>
       invoke<Record<string, unknown>>('buddy_ai_accounts_export', {
         includeCredentials: includeCredentials ?? null,
         password: password ?? null,
+        ids: ids ?? null,
       }),
     /** 账号池导入（accounts_export 回导；加密信封文件须传 password 解密，明文旧文件 password 传 null 兼容） */
     accountsImport: (poolJson: Record<string, unknown>, password?: string | null) =>
@@ -689,8 +716,11 @@ export const api = {
         { sourceUserId, targetUserId, app: app ?? 'WorkBuddy' },
       ),
     // 账号库导入导出扩展（F-46，批次3）
-    accountsExport: (includeCredentials?: boolean) =>
-      invoke<Record<string, unknown>>('workbuddy_accounts_export', { includeCredentials: includeCredentials ?? null }),
+    accountsExport: (includeCredentials?: boolean, ids?: string[]) =>
+      invoke<Record<string, unknown>>('workbuddy_accounts_export', {
+        includeCredentials: includeCredentials ?? null,
+        ids: ids ?? null,
+      }),
     accountsImport: (payload: Record<string, unknown>) =>
       invoke<WbPoolImportResult>('workbuddy_accounts_import', { payload }),
     // OAuth 扫码 + 环境重置（F-50/F-14，批次3）
@@ -818,10 +848,11 @@ export const api = {
      * 账号池导出（M4；includeCredentials=true 必须提供 password——凭证经 AES-256-GCM
      * 加密为 AIWQENC1 信封后才写入导出文件，后端对无密码含凭证导出直接拒绝）
      */
-    accountsExport: (includeCredentials?: boolean, password?: string) =>
+    accountsExport: (includeCredentials?: boolean, password?: string, ids?: string[]) =>
       invoke<QoderPoolExport>('qoder_accounts_export', {
         includeCredentials: includeCredentials ?? null,
         password: password ?? null,
+        ids: ids ?? null,
       }),
     /**
      * 账号池导入（M4；kind 强校验 + uid 幂等原位更新 + device_profile 仅本地为空才补入）。
@@ -833,6 +864,91 @@ export const api = {
     envResetItems: () => invoke<QoderResetItem[]>('qoder_env_reset_items'),
     /** 环境重置执行（M4；自动关闭 Qoder CN，单项失败不中断） */
     envReset: (items: string[]) => invoke<QoderResetResult[]>('qoder_env_reset', { items }),
+  },
+  // ---- CodeArts（华为云码道，国内站；Rust commands/codearts；字段名严格 snake_case）----
+  codearts: {
+    accountsList: () => invoke<CodeartsAccountView[]>('codearts_accounts_list'),
+    /** AK/SK 手工录入（SK 仅提交一次，后端加密落库，前端不回显） */
+    accountImportAkSk: (name: string | undefined, ak: string, sk: string, groupId?: string | null) =>
+      invoke<CodeartsAccountView>('codearts_account_import_ak_sk', {
+        name: name ?? null,
+        ak,
+        sk,
+        group_id: groupId ?? null,
+      }),
+    accountSave: (id: string, name?: string, note?: string, groupId?: string | null) =>
+      invoke('codearts_account_save', {
+        id,
+        name: name ?? null,
+        note: note ?? null,
+        // undefined = 保持不变（null）；null/'' = 清空为未分组（''，后端 group_id="" 即未分组）
+        // 此前 null 直接透传，后端 if let Some 语义保留原值——选「未分组」永远无效还假成功
+        groupId: groupId === undefined ? null : groupId || '',
+      }),
+    accountRemove: (id: string) => invoke('codearts_account_remove', { id }),
+    /** 导出账号（ids 省略=全部；含 vault 明文 AK/SK，调用前必须二次确认） */
+    accountsExport: (ids?: string[]) =>
+      invoke<Record<string, unknown>>('codearts_accounts_export', { ids: ids ?? null }),
+    /** 导入预览（解析文件、标记已存在、列出将新增分组，不写盘） */
+    importPreview: (content: string) =>
+      invoke<CodeartsImportPreview>('codearts_accounts_import_preview', { content }),
+    /** 导入账号；only = 仅导入指定文件下标，缺省全量 */
+    importAccounts: (content: string, only?: number[]) =>
+      invoke<CodeartsImportReport>('codearts_accounts_import', { content, only: only ?? null }),
+    checkinStart: (opts?: { user_ids?: string[]; skip_checked_in?: boolean }) =>
+      invoke('codearts_checkin_start', {
+        user_ids: opts?.user_ids ?? null,
+        skip_checked_in: opts?.skip_checked_in ?? true,
+      }),
+    checkinResults: (days?: number) =>
+      invoke<CodeartsCheckinRecord[]>('codearts_checkin_results', { days: days ?? null }),
+    checkinTaskRegister: (times: string[]) => invoke('codearts_checkin_task_register', { times }),
+    checkinTaskStatus: () => invoke<string[]>('codearts_checkin_task_status'),
+    checkinTaskUnregister: () => invoke('codearts_checkin_task_unregister'),
+    creditsFetch: (userId?: string, fresh?: boolean) =>
+      invoke<CodeartsCreditsResult>('codearts_credits_fetch', {
+        user_id: userId ?? null,
+        fresh: fresh ?? null,
+      }),
+    creditsHistoryList: () => invoke<CodeartsCreditsHistoryResult>('codearts_credits_history_list'),
+    /** 官网每日用量增量同步（SyncUserDailyIndicators，天×账号×模型粒度落库；fresh=强制回溯 30 天） */
+    usageSync: (userId?: string, fresh?: boolean) =>
+      invoke<CodeartsUsageSyncResult>('codearts_usage_sync', {
+        user_id: userId ?? null,
+        fresh: fresh ?? null,
+      }),
+    /** 官网每日用量明细查询（落库缓存，纯本地零网络；会话明细官方源） */
+    usageDailyQuery: (opts: { start: string; end: string; userId?: string | null; model?: string | null }) =>
+      invoke<CodeartsUsageDailyRow[]>('codearts_usage_daily_query', {
+        start: opts.start,
+        end: opts.end,
+        user_id: opts.userId ?? null,
+        model: opts.model ?? null,
+      }),
+    /** 官网每日用量同步状态（是否已有落库 + 最早日期 + 上次同步点） */
+    usageStatus: () => invoke<CodeartsUsageStatus>('codearts_usage_status'),
+    /** 会话明细（官方源：每日用量按「天×账号×模型」聚合行模拟，纯落库零网络） */
+    usageSessions: (opts: { start: string; end: string; userId?: string | null; model?: string | null; page?: number; pageSize?: number }) =>
+      invoke<CodeartsSessionsResult>('codearts_usage_sessions_query', {
+        start: opts.start,
+        end: opts.end,
+        user_id: opts.userId ?? null,
+        model: opts.model ?? null,
+        page: opts.page ?? null,
+        page_size: opts.pageSize ?? null,
+      }),
+    settingsGet: () => invoke<CodeartsSettings>('codearts_settings_get'),
+    settingsSet: (patch: CodeartsSettings) => invoke('codearts_settings_set', { patch }),
+    /** 手动触发一轮全池凭证续期（与调度器 codearts-refresh 同款；调度 tick 同刻占用锁时返回 skipped） */
+    credentialsRefresh: () =>
+      invoke<{ ok: boolean; accounts?: number; refreshed?: number; needs_relogin?: number; skipped?: string }>(
+        'codearts_credentials_refresh',
+      ),
+    /** 华为云浏览器 OAuth 登录（PKCE+DPoP）；返回授权 URL 供手动兜底 */
+    oauthLogin: () => invoke<string>('codearts_oauth_login'),
+    oauthCancel: () => invoke('codearts_oauth_cancel'),
+    /** 手动粘贴兜底：回环端口被占时把浏览器回调 URL（或裸授权码）粘贴回来换凭据入池 */
+    oauthSubmitCode: (code: string) => invoke('codearts_oauth_submit_code', { code }),
   },
   oauth: {
     getLoginUrl: () => invoke<OAuthLoginUrl>('oauth_get_login_url'),
@@ -943,6 +1059,26 @@ export const api = {
         buddyAiTagIds?: string[] | null;
         /** buddy-ai 池内调度策略（空串 = 跟随 Trae 池）；null/未传 = 保留原值 */
         buddyAiStrategy?: string;
+        /** CodeArts 上游开关（华为云码道）；null/未传 = 保留原值 */
+        codeartsEnabled?: boolean;
+        /** CodeArts 竞速对冲阈值毫秒（0 = 关闭）；null/未传 = 保留原值 */
+        codeartsHedgeThresholdMs?: number;
+        /** CodeArts 会话粘性开关；null/未传 = 保留原值 */
+        codeartsStickyEnabled?: boolean;
+        /** CodeArts 池账号并发上限（0 = 不限）；null/未传 = 保留原值 */
+        codeartsAccountConcurrencyLimit?: number;
+        /** CodeArts 池粘性 TTL 秒；null/未传 = 保留原值 */
+        codeartsPoolStickyTtlSecs?: number;
+        /** CodeArts 会话粘性 TTL 秒；null/未传 = 保留原值 */
+        codeartsStickyTtlSecs?: number;
+        /** CodeArts 池入池白名单（ca- 账号 id）；null/未传 = 保留原值 */
+        codeartsUids?: string[];
+        /** CodeArts 池分组筛选；null/未传 = 保留原值 */
+        codeartsGroupIds?: string[];
+        /** CodeArts 池标签筛选；null/未传 = 保留原值 */
+        codeartsTagIds?: string[] | null;
+        /** CodeArts 池内调度策略（空串 = 跟随 Trae 池）；null/未传 = 保留原值 */
+        codeartsStrategy?: string;
       },
       wbStrategy?: string,
     ) =>
@@ -988,6 +1124,16 @@ export const api = {
         buddyAiGroupIds: wbFlags?.buddyAiGroupIds ?? null,
         buddyAiTagIds: wbFlags?.buddyAiTagIds ?? null,
         buddyAiStrategy: wbFlags?.buddyAiStrategy ?? null,
+        codeartsEnabled: wbFlags?.codeartsEnabled ?? null,
+        codeartsHedgeThresholdMs: wbFlags?.codeartsHedgeThresholdMs ?? null,
+        codeartsStickyEnabled: wbFlags?.codeartsStickyEnabled ?? null,
+        codeartsAccountConcurrencyLimit: wbFlags?.codeartsAccountConcurrencyLimit ?? null,
+        codeartsPoolStickyTtlSecs: wbFlags?.codeartsPoolStickyTtlSecs ?? null,
+        codeartsStickyTtlSecs: wbFlags?.codeartsStickyTtlSecs ?? null,
+        codeartsUids: wbFlags?.codeartsUids ?? null,
+        codeartsGroupIds: wbFlags?.codeartsGroupIds ?? null,
+        codeartsTagIds: wbFlags?.codeartsTagIds ?? null,
+        codeartsStrategy: wbFlags?.codeartsStrategy ?? null,
         wbStrategy: wbStrategy ?? null,
       }),
     poolStatus: () => invoke<PoolStatus[]>('pool_status'),
@@ -1000,8 +1146,12 @@ export const api = {
     qoderPoolStatus: () => invoke<PoolStatus[]>('qoder_pool_status'),
     /** Buddy 国际版（buddy-ai）池实时状态（全局 API 管理·API Keys 调度配置候选） */
     buddyAiPoolStatus: () => invoke<PoolStatus[]>('buddy_ai_pool_status'),
+    /** CodeArts（华为云码道）池实时状态 */
+    codeArtsPoolStatus: () => invoke<PoolStatus[]>('codearts_pool_status'),
     /** 手动同步 Qoder 模型目录（复用每日调度任务入口；返回采纳模型数） */
     qoderCatalogSync: () => invoke<number>('qoder_catalog_sync'),
+    /** 手动同步 CodeArts 模型目录（复用每日调度任务入口；返回采纳模型数） */
+    codeArtsCatalogSync: () => invoke<number>('codearts_catalog_sync'),
     logsList: () => invoke<string[]>('api_logs_list'),
     logsDetail: (date: string) => invoke<string | null>('api_logs_detail', { date }),
     logsSearch: (opts: {
@@ -1101,6 +1251,9 @@ export const api = {
     // Qoder 上游用量统计（qoder_days 桶，与 Trae/WB/Custom 侧分账；上游接入前恒空）
     qoderUsageStats: (days?: number) =>
       invoke<UsageDayView[]>('api_qoder_usage_stats', { days: days ?? null }),
+    // CodeArts 上游用量统计
+    codeArtsUsageStats: (days?: number) =>
+      invoke<UsageDayView[]>('api_codearts_usage_stats', { days: days ?? null }),
     // 自定义模型列表（custom_models.json，OpenAI 兼容上游直通）
     customModelsList: () => invoke<CustomModel[]>('custom_models_list'),
     // 保存自定义模型（upsert：id 空 = 新增；返回保存后的完整列表）
@@ -1117,8 +1270,9 @@ export const api = {
     // 顶层参数用 camelCase（availableOnly），嵌套结构体字段保持 snake_case
     unifiedModels: (availableOnly?: boolean) =>
       invoke<UnifiedModel[]>('api_unified_models', { availableOnly: availableOnly ?? null }),
-    // 池间调度策略（dispatch_policy.json：strategy/priority/per_model/fallback）
+    // 池间调度节点链（dispatch_policy.json：nodes + per_model；strategy/priority/fallback 仅兼容保留）
     dispatchPolicyGet: () => invoke<DispatchPolicy>('dispatch_policy_get'),
+    // 整对象替换（非 patch）：前端保存 nodes/per_model 时必须带回 priority 等隐藏旧字段；
     // 返回规范化后的生效值（前端展示以返回值为准）；落盘即时生效无需重启网关
     dispatchPolicySet: (policy: DispatchPolicy) =>
       invoke<DispatchPolicy>('dispatch_policy_set', { policy }),
@@ -1187,18 +1341,21 @@ export const api = {
     sanitizeSwitchesGet: () => invoke<SanitizeSwitches>('sanitize_switches_get'),
     sanitizeSwitchSet: (pool: 'wb' | 'qoder', enabled: boolean) =>
       invoke<void>('sanitize_switch_set', { pool, enabled }),
-    // ---- 池级伪流式开关 / 重试预算 / keep-alive 间隔（issue #213：仅内存热切换）----
-    // wb = Buddy CN 档（wb_pool）；buddy_ai = 国际档独立灰度；默认关，重启复位
+    // ---- 池级伪流式开关 / 重试预算 / keep-alive 间隔（issue #213：持久化保存，重启保留）----
+    // wb = Buddy CN 档（wb_pool）；buddy_ai = 国际档独立配置；trae = Trae 池（issue #241）
     pseudoStreamSwitchesGet: () => invoke<PseudoStreamSwitches>('pseudo_stream_switches_get'),
-    pseudoStreamSwitchSet: (pool: 'wb' | 'buddy_ai', enabled: boolean) =>
+    pseudoStreamSwitchSet: (pool: 'wb' | 'buddy_ai' | 'trae', enabled: boolean) =>
       invoke<void>('pseudo_stream_switch_set', { pool, enabled }),
-    // 池级换号重试预算：0 = 旧行为（重试机会 = 池内账号数）；重启复位为配置文件值
+    // 池级换号重试预算：0 = 旧行为（重试机会 = 池内账号数）；持久化保存，重启保留
     retryBudgetsGet: () => invoke<RetryBudgets>('retry_budgets_get'),
     retryBudgetSet: (pool: 'wb' | 'buddy_ai', value: number) =>
       invoke<void>('retry_budget_set', { pool, value }),
-    // 伪流式等待期 keep-alive 间隔秒数：0–60，0 = 关闭；重启复位为配置文件值
+    // 伪流式等待期 keep-alive 间隔秒数：0–60，0 = 关闭；持久化保存，重启保留
     pseudoKeepaliveGet: () => invoke<number>('pseudo_keepalive_get'),
     pseudoKeepaliveSet: (secs: number) => invoke<void>('pseudo_keepalive_set', { secs }),
+    // 伪流式首字降级阈值秒（issue #213 P3-3）：0–60，0 = 关闭降级；持久化保存，重启保留
+    pseudoTtftFallbackGet: () => invoke<number>('pseudo_ttft_fallback_get'),
+    pseudoTtftFallbackSet: (secs: number) => invoke<void>('pseudo_ttft_fallback_set', { secs }),
   },
   updater: {
     check: () => invoke<UpdateCheckResult>('update_check'),
@@ -1312,6 +1469,12 @@ export interface ListenerHandlers {
   onProfileDone?: (e: ProfileDoneEvent) => void;
   /** Qoder 签到 NDJSON 进度（payload 为 JSON 字符串，归约前需 parse） */
   onQoderCheckinProgress?: (line: string) => void;
+  /** CodeArts 签到 NDJSON 进度（payload 为 JSON 字符串，归约前需 parse） */
+  onCodeartsCheckinProgress?: (line: string) => void;
+  /** CodeArts OAuth 登录进度 */
+  onCodeartsOAuthProgress?: (e: { stage: string; message: string; auth_url?: string | null }) => void;
+  /** CodeArts OAuth 登录终态 */
+  onCodeartsOAuthDone?: (e: { ok: boolean; id: string; name: string; message: string }) => void;
 }
 
 export async function setupListeners(
@@ -1400,6 +1563,29 @@ export async function setupListeners(
       unsubs.push(
         await listen<string>('qoder-checkin-progress', (e) =>
           handlers.onQoderCheckinProgress!(e.payload),
+        ),
+      );
+    }
+    if (handlers.onCodeartsCheckinProgress) {
+      unsubs.push(
+        await listen<string>('codearts-checkin-progress', (e) =>
+          handlers.onCodeartsCheckinProgress!(e.payload),
+        ),
+      );
+    }
+    if (handlers.onCodeartsOAuthProgress) {
+      unsubs.push(
+        await listen<{ stage: string; message: string; auth_url?: string | null }>(
+          'codearts-oauth-progress',
+          (e) => handlers.onCodeartsOAuthProgress!(e.payload),
+        ),
+      );
+    }
+    if (handlers.onCodeartsOAuthDone) {
+      unsubs.push(
+        await listen<{ ok: boolean; id: string; name: string; message: string }>(
+          'codearts-oauth-done',
+          (e) => handlers.onCodeartsOAuthDone!(e.payload),
         ),
       );
     }

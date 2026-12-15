@@ -65,9 +65,22 @@ export default function Settings() {
 
   const save = async () => {
     if (!form) return;
+    // 审查修复：只提交与基线的差异键（store 层 patch 方针）——全量发送会把其他
+    // 通道（系统设置弹框等）在挂载后刚保存的字段回滚成本页旧值；baselineRef 为
+    // 空时（异常形态）退回全量保持原行为
+    const baseline = baselineRef.current;
+    const patch: Record<string, unknown> = {};
+    if (baseline) {
+      for (const k of Object.keys(form) as (keyof SettingsType)[]) {
+        if (JSON.stringify(form[k]) !== JSON.stringify(baseline[k])) {
+          patch[k] = form[k];
+        }
+      }
+    }
+    const payload = baseline ? (patch as Partial<SettingsType>) : form;
     setSaving(true);
     try {
-      await withMinDelay(saveSettings(form));
+      await withMinDelay(saveSettings(payload));
       baselineRef.current = form; // 保存成功后以提交内容为新基线，恢复对外部变化的跟随
       toast('success', '配置已保存');
     } catch {
@@ -316,7 +329,7 @@ export default function Settings() {
             </label>
           </h3>
           <p className="mb-3 text-xs text-slate-400">
-            应用运行期间每 6 小时自动检查续期临期账号（issue #201：加密调度提升瞬态失败自愈能力；
+            应用运行期间每 6 小时自动检查续期临期账号（加密调度提升瞬态失败自愈能力；
             惰性判定：JWT 剩余 &le;48h 或 refresh_token 临期才真正刷新，减少与 TRAE IDE 的双端互踢）。
             无 refresh_token 的账号自动跳过；刷新失败 30 分钟后自动重试。
           </p>
@@ -327,11 +340,22 @@ export default function Settings() {
 
           <div className="my-4 border-t border-slate-100 dark:border-zinc-800" />
 
-          <h3 className="mb-1 font-medium">每日定时签到</h3>
+          <h3 className="mb-1 flex items-center gap-1.5 font-medium">
+            每日定时签到
+            <label className="ml-auto flex cursor-pointer items-center gap-1.5 text-xs font-normal text-slate-500">
+              <input
+                type="checkbox"
+                checked={form.trae_checkin_enabled !== false}
+                onChange={(e) => update('trae_checkin_enabled', e.target.checked)}
+              />
+              启用
+            </label>
+          </h3>
           <p className="mb-3 text-xs text-slate-400">
             应用内置 Rust 定时调度器：应用运行期间每日到点自动签到（晚于该时刻启动会自动补跑，无需管理员权限），
             触发时刻随底部「保存设置」生效。下方可注册 Windows 计划任务作为兜底，注册时间复用同一时刻，
             在应用未启动时直接运行签到（注册/删除需要管理员权限）。
+            关闭「启用」后，应用内调度与已注册的 Windows 计划任务均停止签到（计划任务到点自动跳过，零网络请求）。
           </p>
           <div className="flex flex-wrap items-center gap-2">
             <label className="label !mb-0">每日触发时刻</label>
@@ -341,11 +365,32 @@ export default function Settings() {
                 type="time"
                 value={form.trae_checkin_hhmm}
                 onChange={(e) => update('trae_checkin_hhmm', e.target.value || '09:00')}
+                disabled={form.trae_checkin_random === true || form.trae_checkin_enabled === false}
+                title={
+                  form.trae_checkin_random === true
+                    ? '已启用随机签到，签到时刻由系统随机规划'
+                    : form.trae_checkin_enabled === false
+                      ? '签到已停用，启用后可编辑'
+                      : undefined
+                }
+                aria-label="Trae 签到时刻"
                 className="input h-9 !w-32 pl-8 text-sm"
               />
             </div>
+            <label className="flex cursor-pointer items-center gap-1.5 text-sm">
+              <input
+                type="checkbox"
+                checked={form.trae_checkin_random === true}
+                onChange={(e) => update('trae_checkin_random', e.target.checked)}
+              />
+              随机签到
+            </label>
             <span className="text-xs text-slate-400">
-              每天 {form.trae_checkin_hhmm || '09:00'} 执行（应用关闭期间不执行）
+              {form.trae_checkin_enabled === false
+                ? '已关闭：应用内调度与已注册的 Windows 计划任务均不再执行 Trae 每日签到'
+                : form.trae_checkin_random
+                  ? '开启：每天为每个账号规划随机签到时刻（白天为主，账号 ≥5 固定 1 个晚间），固定时刻不生效'
+                  : `每天 ${form.trae_checkin_hhmm || '09:00'} 执行（应用关闭期间不执行）`}
             </span>
           </div>
           <div className="mt-2 flex flex-wrap items-center gap-2">

@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "ai-work-assistant"
-version = "3.9.5"
+version = "3.9.10"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -85,6 +85,7 @@ dependencies = [
  "chrono",
  "flate2",
  "futures-util",
+ "hmac",
  "http-body-util",
  "hyper",
  "hyper-rustls",

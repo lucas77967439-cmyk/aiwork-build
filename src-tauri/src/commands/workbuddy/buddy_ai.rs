@@ -924,7 +924,7 @@ pub fn buddy_ai_checkin_start(
         let mut events: Vec<Value> = Vec::new();
         // 审查 #4：传入网关运行态句柄——打卡到账运行期拨进 buddy_ai_pool
         let rt = app.state::<std::sync::Mutex<Option<crate::commands::api_server::ApiServerRuntime>>>();
-        let done = crate::tasks::buddy_ai_checkin::run_checkin_round(&st, Some(rt.inner()), &mut |ev| {
+        let done = crate::tasks::buddy_ai_checkin::run_checkin_round(&st, Some(rt.inner()), None, &mut |ev| {
             // NDJSON 契约对齐 wb-checkin：payload 为序列化 JSON 字符串
             let _ = app.emit("buddy-ai-checkin-progress", serde_json::to_string(ev).unwrap_or_default());
             events.push(ev.clone());
@@ -1141,6 +1141,7 @@ pub(crate) fn spawn_oauth_checkin_catchup_buddy_ai(app: &AppHandle, state: &AppS
             let done = crate::tasks::buddy_ai_checkin::run_checkin_round(
                 &st,
                 Some(rt.inner()),
+                None,
                 &mut |ev| events.push(ev.clone()),
             );
             fs_utils::app_log(
@@ -1195,10 +1196,47 @@ pub fn startup_auto_checkin_buddy_ai(app: &tauri::AppHandle, state: &AppState) {
         let Ok(_guard) = try_acquire_buddy_ai_round() else {
             return;
         };
+        // 需求 2（启动补跑按今日状态过滤，tasks/random_checkin.rs）：今日已完成
+        // 与风控类失败账号跳过不发网络请求，只补未完成与普通失败账号。
+        // 花名册口径与 run_checkin_round 内部一致（仅含凭证账号，对齐 scheduler
+        // 随机分支）：无凭证账号永不产生结果、不会到终态，混入会令补跑日志计数虚高
+        let store = crate::tasks::wb_common::buddy_ai_token_store_load(&data_dir);
+        let tokens = store.get("tokens").and_then(Value::as_object).cloned().unwrap_or_default();
+        let all_uids: Vec<String> = crate::commands::workbuddy::buddy_pool_roster(&st)
+            .into_iter()
+            .filter(|(id, _, _)| {
+                tokens
+                    .get(id)
+                    .and_then(|r| r.get("access_token"))
+                    .and_then(Value::as_str)
+                    .map(|t| !t.is_empty())
+                    .unwrap_or(false)
+            })
+            .map(|(id, _, _)| id)
+            .filter(|id| !id.is_empty())
+            .collect();
+        let plan = crate::tasks::random_checkin::filter_due(
+            &st,
+            crate::tasks::random_checkin::PLAT_BUDDY_AI,
+            &all_uids,
+            false,
+        );
+        if plan.due.is_empty() && !all_uids.is_empty() {
+            fs_utils::app_log(
+                &data_dir,
+                &format!(
+                    "buddy-ai: 启动补跑——今日无待补账号（已完成 {}，风控忽略 {}），跳过",
+                    plan.settled, plan.risk_skipped
+                ),
+            );
+            return;
+        }
         let mut events: Vec<Value> = Vec::new();
         // 审查 #4：传入网关运行态句柄——打卡到账运行期拨进 buddy_ai_pool
         let rt = app2.state::<std::sync::Mutex<Option<crate::commands::api_server::ApiServerRuntime>>>();
-        let done = crate::tasks::buddy_ai_checkin::run_checkin_round(&st, Some(rt.inner()), &mut |ev| events.push(ev.clone()));
+        // all_uids 空（空池/读取失败）传 None 全量 fail-open（空池由轮次自身豁免）
+        let uids_arg = if all_uids.is_empty() { None } else { Some(plan.due) };
+        let done = crate::tasks::buddy_ai_checkin::run_checkin_round(&st, Some(rt.inner()), uids_arg, &mut |ev| events.push(ev.clone()));
         let ok = done.get("ok").and_then(Value::as_i64).unwrap_or(0);
         let failed = done.get("failed").and_then(Value::as_i64).unwrap_or(0);
         fs_utils::app_log(
@@ -2064,8 +2102,14 @@ pub fn buddy_ai_accounts_export(
     include_credentials: Option<bool>,
     // 审查修复（第5项）：含凭证导出的加密口令（前端可传 null；无凭证导出忽略）
     password: Option<String>,
+    ids: Option<Vec<String>>,
 ) -> Result<Value, String> {
-    let pool = load_buddy_pool(&state);
+    let mut pool = load_buddy_pool(&state);
+    let selected: Option<std::collections::HashSet<String>> = ids.map(|list| list.into_iter().collect());
+    if let Some(ref wanted) = selected {
+        pool.accounts.retain(|a| wanted.contains(&a.id));
+    }
+    let selected_ids: std::collections::HashSet<String> = pool.accounts.iter().map(|a| a.id.clone()).collect();
     let mut v = serde_json::to_value(&pool).map_err(|e| format!("序列化失败: {e}"))?;
     v["export_kind"] = json!("buddy-ai-pool");
     v["exported_at"] = json!(chrono::Utc::now().to_rfc3339());
@@ -2075,6 +2119,7 @@ pub fn buddy_ai_accounts_export(
         // 审查修复（第5项）：导出前剥离 machine_id/machine_token——token store
         // 正常不落设备指纹，历史版本/旁路写入存在时防泄漏（对齐 Qoder 侧 §5.10）
         if let Some(map) = tokens.as_object_mut() {
+            map.retain(|id, _| selected_ids.contains(id));
             for rec in map.values_mut() {
                 if let Some(obj) = rec.as_object_mut() {
                     obj.remove("machine_id");
@@ -2446,6 +2491,7 @@ mod tests {
             data_dir: d,
             jwt_refresh_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             qoder_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            codearts_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             wb_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             buddy_ai_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             doubao_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
