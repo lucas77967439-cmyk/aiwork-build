@@ -378,8 +378,11 @@ fn run_checkin_worker(
                 match round_error_types.get(*uid).map(|e| e.as_str()) {
                     // SessionDead=JWT 被服务端吊销（永久）；AuthRejected=服务端拒绝认证
                     // （issue #128，凭证级失效重试无法自愈）；DeviceSigned=服务端按设备
-                    // 当日去重（issue #110，次日 0 点自动解除）——重试必然同样失败，跳过以免白等
-                    Some("SessionDead") | Some("DeviceSigned") | Some("AuthRejected") => false,
+                    // 当日去重（issue #110，次日 0 点自动解除）；NoJwt=未配置 jwt、
+                    // BadJwt=jwt 损坏无法解析（两者均永久冷却，补配后自动解除）——
+                    // 重试必然同样失败，跳过以免白等（与 scheduler 侧排除集对齐）
+                    Some("SessionDead") | Some("DeviceSigned") | Some("AuthRejected")
+                    | Some("NoJwt") | Some("BadJwt") => false,
                     _ => true,
                 }
             })
@@ -464,8 +467,30 @@ fn run_checkin_worker(
         crate::checkin_results::record_today(&state.data_dir, entries);
     }
     emit_final_done(app, ok, already, failed, total_all, notify_done);
-    // _held 持有到全部轮次结束，线程退出自动释放
-    let _held = held;
+    // 显式释放签到互斥（审查问题9）：下方积分快照刷新是逐账号网络请求（可达
+    // 数十秒），在 CheckinGuard 临界区内执行会让刷新期间用户再点签到被
+    // 「已有签到任务正在进行中」误拒——签到轮次已结束、结果已汇总落库，
+    // 互斥的职责（防签到轮次重入）到此完成
+    drop(held);
+    // 签到后刷新积分快照并回写运行池（与调度器 trae-checkin 分支同口径）：
+    // 签到成功当天新增 100 积分包，其到期时间（次日 08:40）晚于旧快照的
+    // credits_expire_at；不刷新的话旧快照到期后 selectable() 会按「积分过期」把
+    // 全池账号过滤掉（余额明明 >0），调度归因 credit_blocked/credit_reserve 恒 503。
+    // 此前只有每天 23:40 的 trae-credits-snapshot 才会回写，白天白等。
+    if ok > 0 || already > 0 {
+        if let Some(rt) = app
+            .try_state::<std::sync::Mutex<Option<crate::commands::api_server::ApiServerRuntime>>>()
+        {
+            if let Err(e) =
+                crate::commands::accounts::refresh_remaining_credits_impl(state, Some(rt.inner()))
+            {
+                crate::fs_utils::app_log(
+                    &state.data_dir,
+                    &format!("签到后积分快照刷新失败: {e}"),
+                );
+            }
+        }
+    }
 }
 
 /// 查询近 N 天签到结果趋势（按日期升序），供 Dashboard 堆叠图使用

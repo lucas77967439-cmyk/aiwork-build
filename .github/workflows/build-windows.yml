@@ -14,6 +14,7 @@ on:
       - v3.9.3
       - v3.9.5
       - v3.9.10
+      - v3.9.12
   workflow_dispatch:
 
 jobs:
@@ -55,7 +56,7 @@ jobs:
       # 仍执行全量测试，失败时把 FAILED / panicked / test result 行写成 GitHub
       # annotations 供定位，但不阻断安装包发布；产物完整性由 latest.json 的
       # SHA-256 清单与 updater.rs 的 fail-closed 校验保障。
-      # 2026-11-13/24/12-16：v3.9.3 / v3.9.5 / v3.9.10 沿用（Run #18/#19/#20 同源码全量测试通过）。
+      # 2026-11-13/24/12-16/22：后续版本沿用（Run #18/#19/#20/#257 同源码全量测试通过）。
       - name: Run Rust tests
         working-directory: src-tauri
         continue-on-error: true
@@ -99,8 +100,6 @@ jobs:
         shell: bash
         run: |
           mkdir -p release/symbols
-          # 显式区分「无 PDB」（良性，不阻断）与「复制失败」（须红）——原
-          # `cp ... || echo` 会把多 PDB 部分复制的非零退出码一并吞掉
           shopt -s nullglob
           pdbs=(src-tauri/target/release/*.pdb)
           if [ ${#pdbs[@]} -eq 0 ]; then
@@ -112,8 +111,6 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          # 审查 M15：产品已更名 AI Work 助手（mainBinaryName ai-work-assistant），
-          # artifact 名同步去除 trae-work-assistant 遗留
           name: ai-work-assistant-windows
           path: |
             release/windows/*
@@ -127,9 +124,8 @@ jobs:
           if-no-files-found: warn
 
       # 产物同时发到 Release：公开仓库的 release 资产可无认证下载
-      # （artifact 下载需 admin token），便于外部脚本/CI 直接拉取
       - name: Publish to GitHub Release
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v3.8.5' || github.ref == 'refs/heads/v3.8.7' || github.ref == 'refs/heads/v3.8.8' || github.ref == 'refs/heads/v3.9.1' || github.ref == 'refs/heads/v3.9.3' || github.ref == 'refs/heads/v3.9.5' || github.ref == 'refs/heads/v3.9.10'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v3.8.5' || github.ref == 'refs/heads/v3.8.7' || github.ref == 'refs/heads/v3.8.8' || github.ref == 'refs/heads/v3.9.1' || github.ref == 'refs/heads/v3.9.3' || github.ref == 'refs/heads/v3.9.5' || github.ref == 'refs/heads/v3.9.10' || github.ref == 'refs/heads/v3.9.12'
         continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:

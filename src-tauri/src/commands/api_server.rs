@@ -199,16 +199,35 @@ pub async fn do_start(
     qoder_pool.set_log_ctx(&state.data_dir, "qoder");
     buddy_ai_pool.set_log_ctx(&state.data_dir, "buddy-ai");
     codearts_pool.set_log_ctx(&state.data_dir, "codearts");
-    // 账号保留剩余积分（issue #91）：调度策略统一配置，启动时四池应用
-    //（credits=0 时无过滤；Qoder 池 credits 恒 None 不受影响，保持口径一致仍设置。
-    // M3 审查修复：buddy-ai 池补齐——原先冷启动漏设，调度策略保存前启动的服务
-    // 国际档不过滤低余额账号，与 dispatch_policy_set 热应用「四池即时生效」不一致）
-    let reserve_credits = crate::api_server::dispatch::load_policy(&state.data_dir).reserve_credits;
-    pool.set_reserve_credits(reserve_credits);
-    wb_pool.set_reserve_credits(reserve_credits);
-    qoder_pool.set_reserve_credits(reserve_credits);
-    buddy_ai_pool.set_reserve_credits(reserve_credits);
-    codearts_pool.set_reserve_credits(reserve_credits);
+    // 账号保留剩余积分（issue #91 per-pool 化）：各池显式值优先（0 = 关闭本池
+    // 过滤），未单独设置（None）的池跟随全局 dispatch_policy.reserve_credits——
+    // 存量 api_pool.json 缺键自动 None，升级后行为不变（默认取原全局配置迁移）。
+    //（credits=0 时无过滤；Qoder 池 credits 恒 None 不受影响，保持口径一致仍设置）
+    let reserve_global = crate::api_server::dispatch::load_policy(&state.data_dir).reserve_credits;
+    // 严格版读池文件（审查 M1）：本函数是运行池 reserve_credits 的**初始装配写点**，
+    // 宽松版读失败折 Default（五池显式值全 None）会把各池显式值静默丢成「跟随全局」
+    // ——且巡检热重载（reload_pools_if_running→apply_pool_snapshot）只重建成员、
+    // 不重设 reserve_credits，丢失会持续到重启或下次保存。读失败跳过显式值装配、
+    // 保留全局默认（行为=全部跟随全局），落日志留痕供排查
+    let pool_cfg = load_pool_file_checked(&state.data_dir);
+    if let Err(e) = &pool_cfg {
+        fs_utils::app_log(
+            &state.data_dir,
+            &format!("[api_pool] 启动装配读取失败，保留积分显式值跳过装配（各池暂跟随全局默认，保存/重启自愈）: {e}"),
+        );
+    }
+    let pool_cfg = pool_cfg.unwrap_or_default();
+    pool.set_reserve_credits(effective_reserve(pool_cfg.trae_reserve_credits, reserve_global));
+    wb_pool.set_reserve_credits(effective_reserve(pool_cfg.wb_reserve_credits, reserve_global));
+    qoder_pool.set_reserve_credits(effective_reserve(pool_cfg.qoder_reserve_credits, reserve_global));
+    buddy_ai_pool.set_reserve_credits(effective_reserve(
+        pool_cfg.buddy_ai_reserve_credits,
+        reserve_global,
+    ));
+    codearts_pool.set_reserve_credits(effective_reserve(
+        pool_cfg.codearts_reserve_credits,
+        reserve_global,
+    ));
     let (pool_count, wb_uids_len, wb_accounts_total, qoder_count, codearts_count) =
         match apply_pool_snapshot(state, &pool, &wb_pool, &qoder_pool, &buddy_ai_pool, &codearts_pool) {
             Ok(t) => t,
@@ -1193,11 +1212,25 @@ fn spawn_pool_reconciler(app: tauri::AppHandle, data_dir: std::path::PathBuf) {
                     // 策略；指纹含策略（resolve_wb 口径），绕过 pool_set 直写 kv 改
                     // 策略时热重载不重设则指纹永不收敛 → 每 3 tick 空转整池重载。
                     // 口径对齐 pool_set 热应用段（Qoder/buddy-ai 空 = 跟随 Trae 池；
-                    // WB 空 = fair_rotation 专属默认，resolve_wb 各自解析）
-                    let pool_file = load_pool_file(&state.data_dir);
+                    // WB 空 = fair_rotation 专属默认，resolve_wb 各自解析）。
+                    // 严格版读取（2026-12 审查 M-1）：此处是运行态写入面（set_strategy），
+                    // 宽松版读失败折 Default 会把五池策略静默重置成默认值——fail-closed
+                    // 放弃本 tick 热应用，进退避下轮重试
+                    let pool_file = load_pool_file_checked(&state.data_dir);
+                    if let Err(e) = &pool_file {
+                        fs_utils::app_log(
+                            &state.data_dir,
+                            &format!(
+                                "池一致性巡检: 策略热应用前读取失败（{e}），本 tick 跳过策略热重设"
+                            ),
+                        );
+                    }
                     // 收敛复验（审查修复）：重载后重算运行池指纹比对 DB 侧口径，
-                    // 未收敛视为疑似口径漂移 → 进入退避，下轮重试
-                    let converged = {
+                    // 未收敛视为疑似口径漂移 → 进入退避，下轮重试。
+                    // 读取失败时收敛判定恒 false：进入既有退避链路
+                    let converged = match &pool_file {
+                        Err(_) => false,
+                        Ok(pool_file) => {
                         let guard = safe_lock(&runtime_state);
                         match guard.as_ref() {
                             Some(rt) => {
@@ -1232,8 +1265,9 @@ fn spawn_pool_reconciler(app: tauri::AppHandle, data_dir: std::path::PathBuf) {
                             }
                             None => false, // 与停止竞态：下轮巡检自然退出
                         }
-                    };
-                    if converged {
+                    }
+                };
+                if converged {
                         reload_backoff.set(0);
                         unconverged.set(0);
                     } else {
@@ -1378,19 +1412,20 @@ pub fn api_server_status(
 
 // ==================== 池管理命令 ====================
 
-/// 读取 api_pool 并应用 Buddy 池旧共享值一次性迁移（纯函数，便于单测）：
-/// per-pool 拆分后旧三池共用字段 `account_concurrency_limit` / `pool_sticky_ttl_secs`
-/// 已退役，迁移口径为**仅 Buddy 池沿用旧共享值**——Buddy 新字段缺失且旧字段存在时
-/// 回填旧值（下次 pool_set 保存即落盘固化，读取侧幂等），Trae/Qoder 池直接落
-/// serde default（并发 1 / 池粘性 300s / 会话粘性 1800s）。
-/// 入参为 kv 原始文本（None = 无记录），反序列化失败回退 Default（与 kv_get 一致）
-fn load_pool_file_with_legacy_migration(raw: Option<String>) -> ApiPoolFile {
-    let Some(text) = raw else {
-        return ApiPoolFile::default();
-    };
-    let parsed: serde_json::Value =
-        serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
-    let mut pf: ApiPoolFile = serde_json::from_value(parsed.clone()).unwrap_or_default();
+/// 解析 api_pool 原始文本 + 应用 Buddy 旧共享值一次性回填（生产共用核，第4轮
+/// 审查 H1 修复）：严格化改造曾把回填逻辑随 #[cfg(test)] 收口一起从生产读取面
+/// 移除——存量旧键（`account_concurrency_limit` / `pool_sticky_ttl_secs`）行解析
+/// 成功但 wb 新字段缺失（serde 静默忽略未知旧键），读取恒落 serde default，下次
+/// pool_set 整键写回即把默认值固化落盘、原配置不可恢复。回填口径（per-pool 拆分
+/// 既定语义）：仅 Buddy 池沿用旧共享值——wb 新字段缺失且旧字段存在时回填（下次
+/// pool_set 保存即落盘固化，读取侧幂等），Trae/Qoder 池直接落 serde default
+///（并发 1 / 池粘性 300s / 会话粘性 1800s）。
+/// 入参为 kv 原始文本；非法 JSON / 结构损坏 Err 上抛（fail-closed，拒绝覆写）
+fn parse_pool_file_with_legacy_backfill(raw: &str) -> Result<ApiPoolFile, String> {
+    let parsed: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| format!("api_pool 存量行损坏（非法 JSON），拒绝以默认值整键覆写: {e}"))?;
+    let mut pf: ApiPoolFile = serde_json::from_value(parsed.clone())
+        .map_err(|e| format!("api_pool 存量行结构损坏（字段类型不匹配），拒绝以默认值整键覆写: {e}"))?;
     if parsed.get("wb_account_concurrency_limit").is_none() {
         if let Some(old) = parsed
             .get("account_concurrency_limit")
@@ -1407,17 +1442,32 @@ fn load_pool_file_with_legacy_migration(raw: Option<String>) -> ApiPoolFile {
             pf.wb_pool_sticky_ttl_secs = old;
         }
     }
-    pf
+    Ok(pf)
+}
+
+/// 宽松版（仅测试面）：无记录 / 损坏行回退 Default（与旧 kv_get 回退语义一致），
+/// 供既有单测锚定迁移口径；生产读取面一律走严格版 [`load_pool_file_checked`]
+#[cfg(test)]
+fn load_pool_file_with_legacy_migration(raw: Option<String>) -> ApiPoolFile {
+    match raw {
+        Some(text) => parse_pool_file_with_legacy_backfill(&text).unwrap_or_default(),
+        None => ApiPoolFile::default(),
+    }
 }
 
 /// 严格版读取（R1 fail-closed，审查修复）：区分「无键（Ok(None)）」与「读库失败
 ///（Err，lock_conn 超时兜底后现实可达）」。**全部读改写基线必须走本入口**——
 /// 读失败折成 Default 再整键写回，会把 api_pool 全量配置（四池开关/策略/白名单/
-/// TTL/并发/伪流式开关）覆盖丢失；与 migrate.rs redirect_api_pool_group_ids 同纪律
+/// TTL/并发/伪流式开关）覆盖丢失；与 migrate.rs redirect_api_pool_group_ids 同纪律。
+/// 存量行损坏（非法 JSON/结构损坏）同样 Err 上抛（docker 批审查修复）：原经
+/// 宽松版折 Default——写回点以 Default 基线整键覆写，api_pool 全量配置丢失且
+/// 原始损坏文本被抹；严格上抛后写回点拒绝落盘，原始损坏文本保留可人工取证。
+/// 合法行（含仅旧共享键的存量行）经 Buddy 旧值回填后返回（第4轮审查 H1 修复，
+/// 回归测试 checked_reader_preserves_legacy_shared_values）
 pub(crate) fn load_pool_file_checked(data_dir: &std::path::Path) -> Result<ApiPoolFile, String> {
     match crate::store::db(data_dir).kv_get_raw_checked("api_pool")? {
         None => Ok(ApiPoolFile::default()),
-        Some(raw) => Ok(load_pool_file_with_legacy_migration(Some(raw))),
+        Some(raw) => parse_pool_file_with_legacy_backfill(&raw),
     }
 }
 
@@ -1441,6 +1491,68 @@ pub(crate) fn load_pool_file(data_dir: &std::path::Path) -> ApiPoolFile {
 #[tauri::command]
 pub fn pool_list(state: State<'_, AppState>) -> ApiPoolFile {
     load_pool_file(&state.data_dir)
+}
+
+/// 各池「账号保留剩余积分」生效值（issue #91 per-pool 化，纯函数便于单测）：
+/// 本池显式值（Some）优先；None = 未单独设置，跟随全局 dispatch_policy.reserve_credits
+/// （存量迁移口径：默认取原全局配置）；负值防御归零（0 = 关闭本池过滤）
+pub(crate) fn effective_reserve(pool: Option<f64>, global: f64) -> f64 {
+    pool.unwrap_or(global).max(0.0)
+}
+
+/// 清除某池「账号保留剩余积分」显式值，恢复跟随全局 dispatch_policy.reserve_credits
+/// （issue #91 per-pool 化，2026-12 审查补遗）：pool_set 的 None = 保留原值语义与
+/// 「未设置」编码撞车，显式值一经设置无法经 pool_set 清除（前端 null 双语义）——
+/// 本命令补上显式清除入口。R1 fail-closed：读基线走严格版，读失败放弃写；
+/// POOL_CFG_LOCK 互斥对齐 pool_set 写点。未知池名 Err 拒绝（防调用方拼写漂移）。
+/// 返回清除后的生效值（follow_global），供前端 toast 回显。
+#[tauri::command]
+pub fn pool_reserve_reset(
+    state: State<'_, AppState>,
+    runtime: State<'_, Mutex<Option<ApiServerRuntime>>>,
+    pool: String,
+) -> Result<f64, String> {
+    // 池名合法性校验（写侧字段选择用 if/else 直接改，避免 match 分支闭包生命周期）
+    match pool.as_str() {
+        "trae" | "buddy" | "qoder" | "buddy-ai" | "codearts" => {}
+        other => return Err(format!("未知资源池: {other}")),
+    };
+    let _cfg = POOL_CFG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pool_file = load_pool_file_checked(&state.data_dir)?;
+    let field = match pool.as_str() {
+        "trae" => &mut pool_file.trae_reserve_credits,
+        "buddy" => &mut pool_file.wb_reserve_credits,
+        "qoder" => &mut pool_file.qoder_reserve_credits,
+        "buddy-ai" => &mut pool_file.buddy_ai_reserve_credits,
+        _ => &mut pool_file.codearts_reserve_credits,
+    };
+    let existed = field.is_some();
+    *field = None;
+    if existed {
+        crate::store::db(&state.data_dir).kv_set("api_pool", &pool_file)?;
+    }
+    drop(_cfg);
+    // 热应用（配置锁外，对齐 pool_set）：运行中网关恢复该池跟随全局值；
+    // 服务未运行时 no-op（下次启动按池文件 None 跟随全局，do_start 已同口径）
+    if let Some(rt) = safe_lock(&runtime).as_ref() {
+        let reserve_global =
+            crate::api_server::dispatch::load_policy(&state.data_dir).reserve_credits;
+        match pool.as_str() {
+            "trae" => rt.shared.pool.set_reserve_credits(reserve_global),
+            "buddy" => rt.shared.wb_pool.set_reserve_credits(reserve_global),
+            "qoder" => rt.shared.qoder_pool.set_reserve_credits(reserve_global),
+            "buddy-ai" => rt.shared.buddy_ai_pool.set_reserve_credits(reserve_global),
+            "codearts" => rt.shared.codearts_pool.set_reserve_credits(reserve_global),
+            _ => unreachable!("field 映射已校验池名"),
+        }
+    }
+    fs_utils::app_log(
+        &state.data_dir,
+        &format!(
+            "[api_pool] {pool} 池保留积分显式值已清除，恢复跟随全局 dispatch_policy（显式值原先在位: {existed}）"
+        ),
+    );
+    Ok(crate::api_server::dispatch::load_policy(&state.data_dir).reserve_credits)
 }
 
 /// Buddy 池生效入池白名单（纯函数，便于单测）：显式 wb_enabled_uids 优先；
@@ -1779,9 +1891,15 @@ pub fn reload_pools_if_running(
 /// 调用，让 expire_first 等策略基于最新积分选号。此前刷新只写库不回写池，秃号
 /// 内存中 credits>0 永远 selectable、粘性/策略持续命中同一账号。服务未运行时
 /// no-op；仅回写 Trae 池（WB 池经 write_back_pool_balances 独立链路运行期拨新）。
+/// `fresh_uids`（2026-12 审查问题1 逐 uid 门控）：本轮真实采集成功的 uid 集合。
+/// Some 时快照仅回写这些 uid——pool 侧 update_credits_snapshot 对命中的每个 uid
+/// 无条件拨新 credits_fetched_at，把「本轮查询失败、余额未变」的账号也判「新鲜」
+/// 会让 reserve 过滤 fail-open（陈旧余额持续可取号），与 impl 侧 updated_at 的
+/// ok_count 门控同口径；None = 不过滤（既有调用面语义，保留给非 impl 入口）。
 pub fn push_credits_if_running(
     state: &AppState,
     runtime: &Mutex<Option<ApiServerRuntime>>,
+    fresh_uids: Option<&std::collections::BTreeSet<String>>,
 ) {
     // 锁序纪律（同 reload_pools_if_running）：runtime 锁内只克隆共享句柄，
     // remaining_credits 读库放锁外，避免与「持库锁等 runtime 锁」的命令路径互相等待
@@ -1799,6 +1917,7 @@ pub fn push_credits_if_running(
     let pool_snapshot: std::collections::HashMap<String, (f64, Option<i64>)> = credits_file
         .credits
         .iter()
+        .filter(|(uid, _)| fresh_uids.is_none_or(|s| s.contains(*uid)))
         .map(|(uid, c)| {
             (
                 uid.clone(),
@@ -1812,7 +1931,11 @@ pub fn push_credits_if_running(
     shared.pool.update_credits_snapshot(&pool_snapshot);
     fs_utils::app_log(
         &state.data_dir,
-        &format!("API服务池积分回写(运行期): n={}", pool_snapshot.len()),
+        &format!(
+            "API服务池积分回写(运行期): n={}{}",
+            pool_snapshot.len(),
+            fresh_uids.map(|s| format!("（本轮采集成功 {} / 快照 {}，失败 uid 不拨新）", s.len(), credits_file.credits.len())).unwrap_or_default(),
+        ),
     );
 }
 
@@ -1863,6 +1986,13 @@ fn merge_pool_set(
     // buddy-ai（国际版）显式会话粘性开关 + 池粘性 TTL（§4.2）；None = 保留原值
     buddy_ai_sticky_enabled: Option<bool>,
     buddy_ai_pool_sticky_ttl_secs: Option<u64>,
+    // 各池账号保留剩余积分阈值（issue #91 per-pool 化）；None = 保留原值，
+    // Some(v) = 覆盖本池显式值（0 = 关闭本池过滤；运行时 None 池跟随全局值）
+    trae_reserve_credits: Option<f64>,
+    wb_reserve_credits: Option<f64>,
+    qoder_reserve_credits: Option<f64>,
+    buddy_ai_reserve_credits: Option<f64>,
+    codearts_reserve_credits: Option<f64>,
 ) -> ApiPoolFile {
     // Trae 池白名单剥离 wb- 前缀条目：WB 账号归属独立白名单 wb_enabled_uids，
     // 旧版混存于共享 enabled_uids（历史兼容形态），保存时迁移归位防丢失
@@ -1961,6 +2091,13 @@ fn merge_pool_set(
         codearts_account_concurrency_limit: existing.codearts_account_concurrency_limit,
         codearts_pool_sticky_ttl_secs: existing.codearts_pool_sticky_ttl_secs,
         codearts_sticky_ttl_secs: existing.codearts_sticky_ttl_secs,
+        // 各池保留积分阈值（issue #91 per-pool 化）：Some 覆盖本池显式值（含 0 = 关闭
+        // 过滤），None = 保留原值（未设置池运行时跟随全局 dispatch_policy 值）
+        trae_reserve_credits: trae_reserve_credits.or(existing.trae_reserve_credits),
+        wb_reserve_credits: wb_reserve_credits.or(existing.wb_reserve_credits),
+        qoder_reserve_credits: qoder_reserve_credits.or(existing.qoder_reserve_credits),
+        buddy_ai_reserve_credits: buddy_ai_reserve_credits.or(existing.buddy_ai_reserve_credits),
+        codearts_reserve_credits: codearts_reserve_credits.or(existing.codearts_reserve_credits),
     }
 }
 
@@ -2050,6 +2187,13 @@ pub fn pool_set(
     codearts_sticky_ttl_secs: Option<u64>,
     codearts_hedge_threshold_ms: Option<u64>,
     codearts_sticky_enabled: Option<bool>,
+    // 各池账号保留剩余积分阈值（issue #91 per-pool 化）；None = 保留原值，
+    // Some(v) = 覆盖（0 = 关闭本池过滤；未设置池运行时跟随全局 dispatch_policy 值）
+    trae_reserve_credits: Option<f64>,
+    wb_reserve_credits: Option<f64>,
+    qoder_reserve_credits: Option<f64>,
+    buddy_ai_reserve_credits: Option<f64>,
+    codearts_reserve_credits: Option<f64>,
 ) -> Result<(), String> {
     // B1（审查修复清单 v1.4.9）：api_pool 整文档覆盖写互斥——3 个写点
     // （本命令 / shared_groups ③段 / tags ③段）并发「load→merge→kv_set」互相
@@ -2093,6 +2237,11 @@ pub fn pool_set(
         trae_enabled,
         buddy_ai_sticky_enabled,
         buddy_ai_pool_sticky_ttl_secs,
+        trae_reserve_credits,
+        wb_reserve_credits,
+        qoder_reserve_credits,
+        buddy_ai_reserve_credits,
+        codearts_reserve_credits,
     );
     // 标签筛选在 merge 后追加应用（merge_pool_set 纯函数签名不动，存量单测零改动）：
     // 显式空数组 = 清空标签筛选，None = 保留
@@ -2292,6 +2441,31 @@ pub fn pool_set(
             pool_file.codearts_pool_sticky_ttl_secs, std::sync::atomic::Ordering::Relaxed,
         );
         rt.shared.codearts_sticky.set_explicit_ttl(pool_file.codearts_sticky_ttl_secs as i64);
+        // 各池保留积分阈值热应用（issue #91 per-pool 化）：显式值优先，
+        // 未设置（None）池跟随全局 dispatch_policy.reserve_credits——全局值取
+        // save_policy 写盘后的最新值（与 dispatch_policy_set 热应用同一读法），
+        // dispatch_policy 自带缓存，无读库开销
+        let reserve_global = crate::api_server::dispatch::load_policy(&state.data_dir).reserve_credits;
+        rt.shared.pool.set_reserve_credits(effective_reserve(
+            pool_file.trae_reserve_credits,
+            reserve_global,
+        ));
+        rt.shared.wb_pool.set_reserve_credits(effective_reserve(
+            pool_file.wb_reserve_credits,
+            reserve_global,
+        ));
+        rt.shared.qoder_pool.set_reserve_credits(effective_reserve(
+            pool_file.qoder_reserve_credits,
+            reserve_global,
+        ));
+        rt.shared.buddy_ai_pool.set_reserve_credits(effective_reserve(
+            pool_file.buddy_ai_reserve_credits,
+            reserve_global,
+        ));
+        rt.shared.codearts_pool.set_reserve_credits(effective_reserve(
+            pool_file.codearts_reserve_credits,
+            reserve_global,
+        ));
     }
     // 成员/分组热应用：此前仅策略/参数热生效，成员变更要求重启服务；
     // 现统一走凭据/成员变更联动热重载，保存账号池后立即生效
@@ -3102,20 +3276,16 @@ pub fn api_keys_org_preview(
                 &idx,
             ));
         }
-        // 与运行时 pool_constraints 分池语义对齐（issue #30）：
-        // - 混合白名单（组/标签已配置 → 展开条目必带前缀；或精确白名单含前缀条目）
-        //   → 裸 uid 防御性归属 buddy（旧数据混入兜底，与运行时一致）
-        // - 非混合（全裸 uid 旧语义）→ 白名单整体作用于 bind_pool 所指池
-        //   （未绑定 = buddy，F-35 旧语义；bind=trae/buddy 各归其池）
-        let mixed = !k.allowed_groups.is_empty()
-            || !k.allowed_tags.is_empty()
-            || k.allowed_accounts.iter().any(|u| split_pool_tagged(u).0.is_some());
+        // 与运行时 pool_constraints 分池语义对齐（issue #30 + 2026-12 审查 H-1）：
+        // 裸 uid 归属 = 绑定池（缺失归 buddy），混合/非混合统一口径——运行时
+        // pool_constraints 的 mixed 分支裸条目同样归 bind_pool；非混合时白名单
+        // 整体作用于 bind_pool 所指池（未绑定 = buddy，F-35 旧语义）
         let legacy_pool = parse_bind_pool(&k.bind_pool).unwrap_or("buddy");
         let mut counts: HashMap<String, usize> = HashMap::new();
         for u in &allowed {
             let pool = match split_pool_tagged(u) {
                 (Some(p), _) => p,
-                (None, _) => if mixed { "buddy" } else { legacy_pool },
+                (None, _) => legacy_pool,
             };
             *counts.entry(pool.to_string()).or_default() += 1;
         }
@@ -3244,20 +3414,37 @@ pub fn dispatch_policy_set(
     policy: crate::api_server::dispatch::DispatchPolicy,
 ) -> Result<crate::api_server::dispatch::DispatchPolicy, String> {
     crate::api_server::dispatch::save_policy(&state.data_dir, &policy)?;
-    // 账号保留剩余积分（issue #91）热应用：保存后五池即时生效
+    // 账号保留剩余积分（issue #91 per-pool 化）热应用：保存后仅对「未单独设置」
+    // 的池即时生效全局默认值——已显式设置本池值的池不受全局保存影响（否则任何
+    // 一次调度策略中心保存都会把各应用页的独立值覆盖回去）；None = 跟随全局。
+    // 读侧走严格版（R1 fail-closed）：读失败跳过热应用保持池内存现值——若按
+    // fail-open 折 Default（全 None），会把运行中各池显式值错误覆盖回全局值。
     //（配置锁外，与 pool_set 热应用同模式；负值由 set_reserve_credits 防御归零）
-    if let Some(rt) = safe_lock(&runtime).as_ref() {
-        rt.shared.pool.set_reserve_credits(policy.reserve_credits);
-        rt.shared.wb_pool.set_reserve_credits(policy.reserve_credits);
-        rt.shared
-            .qoder_pool
-            .set_reserve_credits(policy.reserve_credits);
-        rt.shared
-            .buddy_ai_pool
-            .set_reserve_credits(policy.reserve_credits);
-        rt.shared
-            .codearts_pool
-            .set_reserve_credits(policy.reserve_credits);
+    let pool_cfg = load_pool_file_checked(&state.data_dir);
+    if let Ok(pool_cfg) = pool_cfg {
+        if let Some(rt) = safe_lock(&runtime).as_ref() {
+            if pool_cfg.trae_reserve_credits.is_none() {
+                rt.shared.pool.set_reserve_credits(policy.reserve_credits);
+            }
+            if pool_cfg.wb_reserve_credits.is_none() {
+                rt.shared.wb_pool.set_reserve_credits(policy.reserve_credits);
+            }
+            if pool_cfg.qoder_reserve_credits.is_none() {
+                rt.shared
+                    .qoder_pool
+                    .set_reserve_credits(policy.reserve_credits);
+            }
+            if pool_cfg.buddy_ai_reserve_credits.is_none() {
+                rt.shared
+                    .buddy_ai_pool
+                    .set_reserve_credits(policy.reserve_credits);
+            }
+            if pool_cfg.codearts_reserve_credits.is_none() {
+                rt.shared
+                    .codearts_pool
+                    .set_reserve_credits(policy.reserve_credits);
+            }
+        }
     }
     Ok(crate::api_server::dispatch::load_policy(&state.data_dir))
 }
@@ -3601,6 +3788,37 @@ mod legacy_migration_tests {
         let bad = load_pool_file_with_legacy_migration(Some("not-json".into()));
         assert_eq!(bad.pseudo_ttft_fallback_secs, 10);
     }
+
+    #[test]
+    fn checked_reader_preserves_legacy_shared_values() {
+        // 第4轮审查 H1 回归：严格版生产读取必须保留 Buddy 旧共享值回填——严格化
+        // 改造曾把回填逻辑随宽松版一起从生产读取面移除，存量旧键行解析成功但 wb
+        // 新字段缺失（serde 静默忽略未知旧键），读取恒落 default，下次 pool_set
+        // 整键写回即把默认值固化落盘、原配置不可恢复
+        let dir = std::env::temp_dir().join(format!(
+            "twa_pool_checked_legacy_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = r#"{
+            "enabled_uids": ["u1"],
+            "strategy": "weighted",
+            "account_concurrency_limit": 4,
+            "pool_sticky_ttl_secs": 900
+        }"#;
+        crate::store::db(&dir).kv_set_raw("api_pool", raw).unwrap();
+        let pf = super::load_pool_file_checked(&dir).expect("合法存量行（含仅旧键）不得 Err");
+        assert_eq!(pf.wb_account_concurrency_limit, 4);
+        assert_eq!(pf.wb_pool_sticky_ttl_secs, 900);
+        // Trae/Qoder 池不沿用旧共享值（per-pool 拆分既定语义）
+        assert_eq!(pf.trae_account_concurrency_limit, 1);
+        assert_eq!(pf.trae_pool_sticky_ttl_secs, 300);
+        // 损坏行仍 Err（fail-closed 不回归）
+        crate::store::db(&dir).kv_set_raw("api_pool", "not-json").unwrap();
+        assert!(super::load_pool_file_checked(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -3670,6 +3888,12 @@ mod pool_merge_tests {
             codearts_account_concurrency_limit: 1,
             codearts_pool_sticky_ttl_secs: 300,
             codearts_sticky_ttl_secs: 1800,
+            // issue #91 per-pool 化：各池显式保留积分阈值（非默认值，验证保留语义）
+            trae_reserve_credits: Some(30.0),
+            wb_reserve_credits: Some(40.0),
+            qoder_reserve_credits: None,
+            buddy_ai_reserve_credits: Some(60.0),
+            codearts_reserve_credits: None,
         }
     }
 
@@ -3686,6 +3910,8 @@ mod pool_merge_tests {
             None, None,
             // Qwen3.8-Flash 免费活动覆盖未传 → 保留原值
             None,
+            // 各池保留积分阈值未传 → 保留原值（issue #91 per-pool 化）
+            None, None, None, None, None,
         );
         assert_eq!(m.enabled_uids, vec!["u2".to_string()]);
         assert!(m.buddy_ai_sticky_enabled, "未传应保留原值");
@@ -3729,6 +3955,48 @@ mod pool_merge_tests {
         assert_eq!(m.buddy_ai_retry_budget, 4);
         // issue #213 P3-3：首字降级阈值未传 → 原样保留（merge 不消费）
         assert_eq!(m.pseudo_ttft_fallback_secs, 12);
+        // issue #91 per-pool 化：各池保留积分阈值未传 → 原样保留（显式值/None 各自保真）
+        assert_eq!(m.trae_reserve_credits, Some(30.0));
+        assert_eq!(m.wb_reserve_credits, Some(40.0));
+        assert_eq!(m.qoder_reserve_credits, None);
+        assert_eq!(m.buddy_ai_reserve_credits, Some(60.0));
+        assert_eq!(m.codearts_reserve_credits, None);
+    }
+
+    #[test]
+    fn reserve_credits_explicit_overrides_and_none_preserves() {
+        // issue #91 per-pool 化：Some 显式覆盖本池值；None 保留 existing（含 None 跟随全局）
+        let m = merge_pool_set(
+            &existing(),
+            vec!["u1".into()],
+            None, None, None, None, None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None,
+            None, None,
+            None,
+            // trae 显式覆盖为 0（关闭过滤）；qoder None→显式 80；buddy-ai None 归位
+            Some(0.0),
+            None,
+            Some(80.0),
+            None,
+            Some(15.0),
+        );
+        assert_eq!(m.trae_reserve_credits, Some(0.0));
+        assert_eq!(m.wb_reserve_credits, Some(40.0), "未传应保留原显式值");
+        assert_eq!(m.qoder_reserve_credits, Some(80.0));
+        assert_eq!(m.buddy_ai_reserve_credits, Some(60.0));
+        assert_eq!(m.codearts_reserve_credits, Some(15.0));
+    }
+
+    #[test]
+    fn effective_reserve_pool_first_global_fallback_clamp() {
+        // 生效值口径：显式值优先 → None 跟随全局 → 负值防御归零
+        use super::effective_reserve;
+        assert_eq!(effective_reserve(Some(30.0), 50.0), 30.0);
+        assert_eq!(effective_reserve(Some(0.0), 50.0), 0.0, "显式 0 = 关闭本池过滤");
+        assert_eq!(effective_reserve(None, 50.0), 50.0, "未设置跟随全局");
+        assert_eq!(effective_reserve(Some(-5.0), 50.0), 0.0, "负值归零防御");
+        assert_eq!(effective_reserve(None, -3.0), 0.0, "全局负值同样归零");
     }
 
     #[test]
@@ -3747,6 +4015,7 @@ mod pool_merge_tests {
             None, None,
             // Qwen3.8-Flash 免费活动覆盖未传 → 保留原值
             None,
+            None, None, None, None, None,
         );
         // Trae 白名单剥离 wb- 条目
         assert_eq!(m.enabled_uids, vec!["1001".to_string(), "1002".to_string()]);
@@ -3859,6 +4128,7 @@ mod pool_merge_tests {
             None,
             // Qwen3.8-Flash 免费活动覆盖未传 → 保留原值
             None,
+            None, None, None, None, None,
         );
         assert_eq!(m.wb_enabled_uids, vec!["wb-new".to_string()]);
         assert_eq!(m.enabled_uids, vec!["u1".to_string()]);
@@ -3952,6 +4222,12 @@ mod pool_merge_tests {
             None,
             // Qwen3.8-Flash 免费活动覆盖未传 → 保留原值
             None,
+            // 各池保留积分阈值：显式传入 → 覆盖；未传 → 保留原值（issue #91 per-pool 化）
+            Some(10.0),
+            None,
+            None,
+            None,
+            None,
         );
         assert_eq!(m.strategy, "p2c");
         assert_eq!(m.wb_strategy, "");
@@ -3988,6 +4264,7 @@ mod pool_merge_tests {
             None, None, None, None, None, None, None, None, None, None,
             None, None,
             None,
+            None, None, None, None, None,
         );
         assert_eq!(m.enabled_uids.len(), 2);
         assert_eq!(m.group_ids, vec!["g2".to_string()]);
@@ -4009,6 +4286,7 @@ mod pool_merge_tests {
             None, None,
             // Qwen3.8-Flash 免费活动覆盖未传 → 保留原值
             None,
+            None, None, None, None, None,
         );
         assert_eq!(m.strategy, "");
         assert_eq!(m.wb_strategy, "");

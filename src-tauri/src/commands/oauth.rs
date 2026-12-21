@@ -12,6 +12,7 @@ use crate::state::AppState;
 /// 会被授权页原样回传为回调的 loginTraceID），PKCE verifier 供 AuthCode 交换。
 /// device_id：本会话选定的凭证设备（issue #76 轮转 / issue #110 合成身份）——
 /// 登录 URL 参数、ExchangeToken DeviceInfo、device_map 回写三者共用同一台，保证同源。
+#[derive(Clone)]
 struct PendingLogin {
     state: String,
     pkce_verifier: String,
@@ -138,6 +139,11 @@ pub struct OAuthCallbackInfo {
     /// 交换与 device_map 回写，保证整条登录链路设备同源
     #[serde(default)]
     pub device_id: Option<String>,
+    /// 回调解析入口的会话快照 state（本回调对应的 loginTraceID）：oauth_login
+    /// 收尾按它做 CAS 清理（仅当在途会话 state 相同才清，防误杀并发新登录）；
+    /// None = 回调发起时无在途会话（重启后粘贴兜底）
+    #[serde(default)]
+    pub login_trace_id: Option<String>,
 }
 
 /// OAuth 登录 URL 响应
@@ -455,36 +461,33 @@ fn credential_binding_counts(
     counts
 }
 
-/// 选择绑定数最少的凭证下标（并列取凭证表序靠前者，保证同状态选择稳定）
-fn select_credential_index(
-    creds: &[crate::icube_auth::DeviceCredential],
-    counts: &std::collections::HashMap<String, usize>,
-) -> Option<usize> {
-    creds
-        .iter()
-        .enumerate()
-        .min_by_key(|(i, c)| (counts.get(&c.device_id).copied().unwrap_or(0), *i))
-        .map(|(i, _)| i)
-}
-
-/// 混合轮转决策（issue #76 轮转 + issue #110 synthetic 隔离，纯函数供单测）：
-/// 真实凭证中存在绑定数 0 的 → 返回该凭证下标（并列取表序靠前者）；全部真实
-/// 凭证均已绑定账号或本机无凭证 → None，调用方走 synthetic 生成路径——每台设备
-/// 只绑 1 个账号才不会触发服务端签到按 x-device-id 的每日去重（issue #110 根因）
+/// 混合轮转决策（issue #76 轮转 + issue #110 synthetic 隔离 + issue #270 负面标记，
+/// 纯函数供单测）：真实凭证中存在「绑定数 0 且未被负面标记」的 → 返回该凭证下标
+///（并列取表序靠前者）；全部真实凭证均已绑定/已标记或本机无凭证 → None，调用方走
+/// synthetic 生成路径——每台设备只绑 1 个账号才不会触发服务端签到按 x-device-id
+/// 的每日去重（issue #110 根因）。saturated 为服务端确认绑定超限的设备（负面标记，
+/// 即使本地计数为 0 也跳过——本地估计感知不到 IDE 内登录/历史版本的服务端绑定）
 fn select_unbound_credential(
     creds: &[crate::icube_auth::DeviceCredential],
     map: &DeviceMap,
     account_uids: &[Option<String>],
+    saturated: &std::collections::HashSet<String>,
 ) -> Option<usize> {
     if creds.is_empty() {
         return None;
     }
     let counts = credential_binding_counts(creds, map, account_uids);
-    let i = select_credential_index(creds, &counts)?;
-    if counts.get(&creds[i].device_id).copied().unwrap_or(0) == 0 {
-        Some(i)
-    } else {
-        None
+    // 负面标记凭证整体退出候选（不参与最小绑定数比较），候选中绑定数最少者
+    // 仍为 0 才可用——候选全部已绑定/已标记 → None 走 synthetic
+    let best = creds
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !saturated.contains(&c.device_id))
+        .min_by_key(|(i, c)| (counts.get(&c.device_id).copied().unwrap_or(0), *i))
+        .map(|(i, _)| i);
+    match best {
+        Some(i) if counts.get(&creds[i].device_id).copied().unwrap_or(0) == 0 => Some(i),
+        _ => None,
     }
 }
 
@@ -499,7 +502,7 @@ fn unbound_credential_index(state: &AppState) -> Option<usize> {
         .iter()
         .map(|a| a.user_id.clone())
         .collect();
-    select_unbound_credential(creds, &map, &uids)
+    select_unbound_credential(creds, &map, &uids, &saturated_device_ids(state))
 }
 
 /// 选定本次登录使用的设备（混合轮转）：
@@ -538,7 +541,7 @@ fn generate_and_persist_login_device(
         &state.data_dir,
         &format!(
             "OAuth: 无未绑定真实凭证，已为登录会话生成合成设备身份（device_id={}，来源 synthetic）",
-            cred.device_id
+            tail8(&cred.device_id)
         ),
     );
     Ok(cred)
@@ -579,7 +582,7 @@ fn take_pending_login_device(
     if store.kv_delete(&key).is_err() {
         fs_utils::app_log(
             &state.data_dir,
-            &format!("OAuth: pending 合成身份删除失败（device_id={device_id}），账号身份未转正，后续刷新可能失配"),
+            &format!("OAuth: pending 合成身份删除失败（device_id={}），账号身份未转正，后续刷新可能失配", tail8(device_id)),
         );
         return None;
     }
@@ -607,6 +610,289 @@ pub(crate) fn remove_account_synthetic_device(state: &AppState, uid: &str) {
     }
     let _ = crate::store::db(&state.data_dir)
         .kv_delete(&format!("{SYNTHETIC_DEVICE_KEY_PREFIX}{uid}"));
+}
+
+// ── 设备绑定上限负面标记（issue #270）────────────────────────────────────────
+//
+// 服务端按 device_id 统计账号绑定数，超限后该设备上的账号能换到 token 但使用类
+// 接口全拒（issue #76 行为）。本地轮转计数仅基于 device_map 估计，感知不到 IDE 内
+// 登录/历史版本积累的服务端绑定——本地以为「绑定数 0」的凭证可能实际已满。签到/
+// 积分查询命中绑定上限错误时，把请求携带的 device_id 记入负面标记（kv，device_id
+// → 命中日期），轮转决策跳过该凭证（即使本地计数为 0），新登录改走 per-uid
+// synthetic 身份。用户在 Trae 客户端解绑账号释放配额后，标记不自动清除（轮转继续
+// 走 synthetic，不影响可用性）；如需复用真实凭证可在数据库 kv 中删除该键。
+
+/// 负面标记存储键：HashMap<device_id, 首次命中日期 yyyy-MM-dd>
+const DEVICE_SATURATED_KEY: &str = "oauth_device_saturated";
+
+/// device_id 日志脱敏（docker 批审查修复）：完整 id 落日志属隐私面（与 vault key、
+/// token 同级），仅保留尾 8 位排障可用。chars() 迭代截取而非字节切片——device_id
+/// 理论可含多字节字符，`&s[n-8..]` 在 UTF-8 边界外会 panic
+fn tail8(s: &str) -> String {
+    let n = s.chars().count();
+    if n <= 8 {
+        return s.to_string();
+    }
+    let tail: String = s.chars().skip(n - 8).collect();
+    format!("…{tail}")
+}
+
+/// 签到/积分查询命中「设备绑定上限」时调用：识别特征词后把请求设备记入负面标记。
+/// 幂等（先读后判：已标记的设备不再重复告警/写入，超限持续期间不刷屏）；
+/// 写入失败显式落日志留痕（下次命中重新写入）。
+/// 回退归属（2026-12 审查 a）：签到侧上报的 device_id 多为 uid 派生伪设备，
+/// 永不命中真实凭证 → saturated 集合永远拦不住真实凭证、轮转仍会把已满的首
+/// 凭证选给新登录。与 credential_binding_counts 统计口径一致：device_id 不在本机
+/// 真实凭证集合内时回退标记首个真实凭证（服务端按真实凭证计数，绑定就在它）；
+/// 回退动作落日志留痕。本机无真实凭证时才按原样记录上报值。
+pub(crate) fn note_device_limit_hit(state: &AppState, device_id: &str, message: &str) {
+    if device_id.is_empty() || !crate::tasks::trae_checkin::is_device_limit_message(message) {
+        return;
+    }
+    // 先读后判（审查 b）：已标记（含回退归属键）快速跳过——幂等命中不再走
+    // kv_update 事务与告警日志，避免超限持续期间每轮签到刷屏
+    let store = crate::store::db(&state.data_dir);
+    let existing: std::collections::HashMap<String, String> = store.kv_get(DEVICE_SATURATED_KEY);
+    // 归属目标：请求设备非本机真实凭证 → 回退首个真实凭证（与统计/轮转口径一致）。
+    // 告警日志只看归属键是否已标记（审查 M 修复：原条件含 device_id 前半恒真——
+    // 派生/伪设备永远不进标记集合，即使归属键已标记快速路径早退，日志也先打一条，
+    // 稳态下每轮命中刷屏且文案声称「回退标记」实际什么都没写）
+    let creds = icube_device_creds();
+    let is_real_cred = creds.iter().any(|c| c.device_id == device_id);
+    let target = if is_real_cred {
+        device_id.to_string()
+    } else {
+        match creds.first() {
+            Some(first) => {
+                if !existing.contains_key(&first.device_id) {
+                    fs_utils::app_log(
+                        &state.data_dir,
+                        &format!(
+                            "OAuth: 设备绑定上限命中 device={}（派生/伪设备，非本机凭证）——\
+                             按绑定统计口径回退标记首个真实凭证 {}",
+                            tail8(device_id),
+                            tail8(&first.device_id)
+                        ),
+                    );
+                }
+                first.device_id.clone()
+            }
+            None => device_id.to_string(), // 本机无真实凭证：按上报原样记录
+        }
+    };
+    if existing.contains_key(&target) {
+        return; // 已标记（快速路径）：不重复告警、不写盘
+    }
+    let since = chrono::Local::now().format("%Y-%m-%d").to_string();
+    // 原子读-改-写（kv_update 事务纪律）：签到任务可由 GUI 与 `--task-run` CLI 并发
+    // 执行，两段式 kv_get→kv_set 会以后写者旧快照整体覆盖丢键。
+    // 注（审查 e 如实描述）：store::kv_update 在进闭包前会把非对象存量归一化为空
+    // 对象（自愈语义），下方 Err 分支按当前实现不可达，仅作防御保留——若未来
+    // store 层去掉归一化，此处仍能 fail-closed 防整键覆写。
+    let marked = store.kv_update(DEVICE_SATURATED_KEY, |v| {
+        let obj = match v.as_object_mut() {
+            Some(o) => o,
+            None => {
+                return Err::<bool, String>("设备负面标记存量值非对象".to_string());
+            }
+        };
+        if obj.contains_key(&target) {
+            return Ok(false); // 幂等：已标记（并发方先写）
+        }
+        obj.insert(
+            target.clone(),
+            serde_json::Value::String(since.clone()),
+        );
+        Ok(true)
+    });
+    match marked {
+        Ok(()) => {
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!(
+                    "OAuth: 设备 {} 服务端绑定已达上限，已负面标记（轮转跳过，新登录走 synthetic 设备身份）",
+                    tail8(&target)
+                ),
+            );
+        }
+        Err(e) => {
+            // 写入失败显式留痕（审查 b）：静默会让标记丢失后轮转继续把已满凭证
+            // 选给新登录，下次命中可重新写入但故障期不可观测
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!(
+                    "OAuth: 设备 {} 负面标记写入失败（轮转暂不跳过，下次命中重试）: {e}",
+                    tail8(&target)
+                ),
+            );
+        }
+    }
+}
+
+/// 已负面标记的设备集合（轮转决策消费）。
+/// 严格版（2026-12 审查 c）：kv_get 的 .ok() 会把读库失败折成空 set 静默失效
+/// （已标记设备重回轮转候选，把已满首凭证选给新登录）——读失败落日志留痕并
+/// 返回空集（轮转可用性优先，日志可观测），不再静默。
+fn saturated_device_ids(state: &AppState) -> std::collections::HashSet<String> {
+    match crate::store::db(&state.data_dir).kv_get_raw_checked(DEVICE_SATURATED_KEY) {
+        Err(e) => {
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!("OAuth: 负面标记读取失败（已标记设备将重回轮转候选，恢复后下次调用生效）: {e}"),
+            );
+            std::collections::HashSet::new()
+        }
+        Ok(None) => std::collections::HashSet::new(),
+        Ok(Some(raw)) => serde_json::from_str::<std::collections::HashMap<String, String>>(&raw)
+            .map(|m| m.into_keys().collect())
+            .unwrap_or_else(|e| {
+                fs_utils::app_log(
+                    &state.data_dir,
+                    &format!("OAuth: 负面标记存量值解析失败（视同未标记，留痕）: {e}"),
+                );
+                std::collections::HashSet::new()
+            }),
+    }
+}
+
+// ── Trae 账号登录设备身份解析（issue #270 切号指纹覆写取值源）────────────────
+
+/// 解析账号的登录设备身份 (machine_id, device_id)——Trae 切号/恢复后本地指纹覆写
+/// 的取值源，使 IDE 本地身份与登录绑定设备同源，消除「synthetic 设备登录、真实
+/// 设备使用」的指纹错位风控。Qoder 侧同职责实现见 commands::qoder::machine_id_of。
+/// 1. per-uid synthetic（oauth_synthetic_device:{uid}）→ 凭证自带 (machine_id, device_id)
+/// 2. device_map 条目 device_id 命中本机真实凭证 → (cred.machine_id, entry.device_id)
+/// 3. 无匹配 → None（调用方跳过覆写，维持现状）
+pub(crate) fn trae_account_device_identity(state: &AppState, uid: &str) -> Option<(String, String)> {
+    if fs_utils::ensure_uid_safe(uid).is_err() {
+        return None;
+    }
+    let store = crate::store::db(&state.data_dir);
+    let saved: serde_json::Value = store.kv_get(&format!("{SYNTHETIC_DEVICE_KEY_PREFIX}{uid}"));
+    if let Some(cred) = crate::icube_auth::device_credential_from_json(&saved) {
+        return Some((cred.machine_id, cred.device_id));
+    }
+    let map = crate::store::docs::device_map_load(&store);
+    let entry = map.get(uid)?;
+    if entry.device_id.is_empty() {
+        return None;
+    }
+    let cred = icube_device_creds()
+        .iter()
+        .find(|c| c.device_id == entry.device_id)?;
+    Some((cred.machine_id.clone(), entry.device_id.clone()))
+}
+
+// ── 设备绑定分布统计（issue #270 账号页预警数据源）──────────────────────────
+
+/// 单台设备的账号绑定分布（account_names 为用户自定义名，非敏感凭证）
+#[derive(Serialize)]
+pub struct DeviceBindingStat {
+    pub device_id: String,
+    /// real=本机真实客户端凭证 / synthetic=per-uid 合成身份 / derived=派生或捕获伪设备
+    pub source: String,
+    pub bound_accounts: usize,
+    pub account_names: Vec<String>,
+    /// 服务端确认绑定超限（负面标记，轮转跳过）
+    pub saturated: bool,
+    pub saturated_since: Option<String>,
+}
+
+/// 设备绑定分布统计：按本机真实凭证 / per-uid synthetic / 派生伪设备三类归组。
+/// 计数口径与轮转决策（credential_binding_counts）一致：device_map 无条目账号计入
+/// 首个真实凭证（历史版本 OAuth 登录恒用首个凭证，服务端绑定即在它）。
+#[tauri::command]
+pub fn device_binding_stats(state: State<AppState>) -> Vec<DeviceBindingStat> {
+    device_binding_stats_impl(state.inner())
+}
+
+fn device_binding_stats_impl(state: &AppState) -> Vec<DeviceBindingStat> {
+    let store = crate::store::db(&state.data_dir);
+    let map = crate::store::docs::device_map_load(&store);
+    let accounts = crate::vault::load_accounts(state);
+    let sat: std::collections::HashMap<String, String> = store.kv_get(DEVICE_SATURATED_KEY);
+    let creds = icube_device_creds();
+    let cred_ids: std::collections::HashSet<&str> =
+        creds.iter().map(|c| c.device_id.as_str()).collect();
+
+    let mut by_device: std::collections::BTreeMap<String, DeviceBindingStat> = Default::default();
+    // 真实凭证预置条目（绑定 0 也展示，前端据此呈现轮转可用性）
+    for c in creds {
+        by_device.insert(
+            c.device_id.clone(),
+            DeviceBindingStat {
+                device_id: c.device_id.clone(),
+                source: "real".into(),
+                bound_accounts: 0,
+                account_names: Vec::new(),
+                saturated: sat.contains_key(&c.device_id),
+                saturated_since: sat.get(&c.device_id).cloned(),
+            },
+        );
+    }
+    let first_cred = creds.first();
+    for acc in &accounts.accounts {
+        let Some(uid) = acc.user_id.as_deref() else {
+            continue;
+        };
+        let name = acc.name.clone();
+        let entry = map.get(uid);
+        let (dev_id, source) = match entry {
+            Some(e) if !e.device_id.is_empty() => {
+                if cred_ids.contains(e.device_id.as_str()) {
+                    (e.device_id.clone(), "real")
+                } else {
+                    let saved: serde_json::Value =
+                        store.kv_get(&format!("{SYNTHETIC_DEVICE_KEY_PREFIX}{uid}"));
+                    match crate::icube_auth::device_credential_from_json(&saved) {
+                        Some(sc) if sc.device_id == e.device_id => (e.device_id.clone(), "synthetic"),
+                        _ => (e.device_id.clone(), "derived"),
+                    }
+                }
+            }
+            // 无条目/空条目：历史 OAuth 恒用首个真实凭证登录（与轮转估计口径一致）
+            _ => match first_cred {
+                Some(c) => (c.device_id.clone(), "real"),
+                None => continue,
+            },
+        };
+        let slot = by_device.entry(dev_id.clone()).or_insert_with(|| DeviceBindingStat {
+            device_id: dev_id.clone(),
+            source: source.to_string(),
+            bound_accounts: 0,
+            account_names: Vec::new(),
+            saturated: sat.contains_key(&dev_id),
+            saturated_since: sat.get(&dev_id).cloned(),
+        });
+        slot.bound_accounts += 1;
+        slot.account_names.push(name.clone());
+        // derived 条目（签到路径 get_device_for 落盘的派生设备）同时计入首个真实
+        // 凭证的绑定数——服务端真实绑定就在首凭证（与 credential_binding_counts
+        // 轮转估计口径一致，2026-12 审查 H1）。此前统计只停留在派生设备行上，
+        // 首凭证 bound_accounts≈0，账号页预警横幅阈值判定（source=real && >=10）
+        // 在 issue #270 的实际受害场景下永不触发
+        if source == "derived" {
+            if let Some(c) = first_cred {
+                let est = by_device.entry(c.device_id.clone()).or_insert_with(|| DeviceBindingStat {
+                    device_id: c.device_id.clone(),
+                    source: "real".to_string(),
+                    bound_accounts: 0,
+                    account_names: Vec::new(),
+                    saturated: sat.contains_key(&c.device_id),
+                    saturated_since: sat.get(&c.device_id).cloned(),
+                });
+                est.bound_accounts += 1;
+                est.account_names.push(format!("{name}（派生）"));
+            }
+        }
+    }
+    let mut out: Vec<DeviceBindingStat> = by_device.into_values().collect();
+    out.sort_by(|a, b| {
+        b.bound_accounts
+            .cmp(&a.bound_accounts)
+            .then_with(|| a.device_id.cmp(&b.device_id))
+    });
+    out
 }
 
 /// OAuth 登录成功后回写 device_map（issue #76 次因修复）：登录/交换签发的新 JWT
@@ -653,7 +939,7 @@ fn writeback_oauth_device(state: &AppState, uid: &str, device_id: &str) {
         let _ = crate::store::docs::device_map_save(&store, &map);
         fs_utils::app_log(
             &state.data_dir,
-            &format!("[OAuth登录] 回写 device_map[{uid}] device_id={device_id}（JWT 与签到设备指纹同源）"),
+            &format!("[OAuth登录] 回写 device_map[{uid}] device_id={}（JWT 与签到设备指纹同源）", tail8(device_id)),
         );
     }
 }
@@ -794,7 +1080,6 @@ pub fn oauth_parse_callback(
         .or_else(|| params.get("user_id"))
         .or_else(|| params.get("UserID"))
         .cloned();
-
     let user_name = params
         .get("userName")
         .or_else(|| params.get("user_name"))
@@ -843,31 +1128,64 @@ pub fn oauth_parse_callback(
     let user_name = params.get("userName").cloned().or(user_name);
     let avatar = params.get("avatar").cloned().or(avatar);
 
+    // 会话快照单次 lock（docker 批审查修复，TOCTOU）：原 loginTraceID 匹配、
+    // authCode 缺失判定、refreshToken 直传判定三处独立 lock LAST_OAUTH_STATE，
+    // 两次 lock 之间并发 oauth_login 覆盖/清空会话会让分支间判定不一致（竞窗内
+    // 直传回调被放行绕过「在途会话必须携带 loginTraceID」防线）。入口取整份
+    // 快照后三分支全部读快照判定，判定面原子一致。
+    // 已知取舍（对抗审查披露）：快照为 None 时，判定与请求处理期间并发签发的
+    // 新会话不会被本回调感知（旧版二次 lock 反而可拒）——该方向窗口为亚毫秒级、
+    // 直传路径前置显式 UI 动作，实质风险可忽略；换取的是有会话场景下不再被
+    // 并发清空竞窗放行（安全主方向 fail-closed）
+    let snapshot = LAST_OAUTH_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .map(|p| (p.state, p.pkce_verifier, p.device_id));
+    let issued_state = snapshot.as_ref().map(|(s, _, _)| s.clone());
+
     // CSRF 校验（抓包固化：state 已不适用，native_ide 流程回调不回传 state，改用
     // loginTraceID 双向绑定——授权页把 login_trace_id 原样回传为 loginTraceID）。
     // 本进程签发过登录会话且回调携带 loginTraceID 时两者必须一致；回调不带
     // loginTraceID 或本进程未签发过（重启后粘贴回调）时保持宽容，不阻断正常登录。
     if let Some(cb_trace) = params.get("loginTraceID").or_else(|| params.get("login_trace_id")) {
-        let issued = LAST_OAUTH_STATE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|p| p.state.clone());
-        if let Some(expected) = issued {
-            if !expected.is_empty() && cb_trace != &expected {
+        if let Some(expected) = issued_state.as_deref() {
+            if !expected.is_empty() && cb_trace != expected {
                 return Err("OAuth loginTraceID 校验失败：回调 URL 与本机发起的登录请求不匹配（可能为伪造或重放），已拒绝".into());
             }
         }
     } else if auth_code.is_some() {
         // 新流程回调必带 loginTraceID：缺失且本机有在途会话时视为不匹配
-        let issued = LAST_OAUTH_STATE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|p| p.state.clone());
-        if issued.is_some() {
+        if issued_state.is_some() {
             return Err("OAuth 回调缺少 loginTraceID，无法确认与本机登录请求的对应关系，已拒绝".into());
         }
+    }
+
+    // refreshToken 直传路径 CSRF 校验（2026-12 审查 d）：无 loginTraceID 且无
+    // authCode 的 refreshToken 直传此前完全跳过 CSRF 匹配——诱导粘贴可把攻击者
+    // 回调注入受害者账号库。对齐 loginTraceID 同强度校验：
+    // - 本机有在途会话：直传回调（老形态）同样不回传 loginTraceID/state，无从
+    //   匹配 → 拒绝（与 authCode 缺失分支同口径：新会话签发后老形态直传不被信任，
+    //   重新走「打开登录页」流程即可）
+    // - 本机无在途会话（重启后粘贴回调兜底场景）：无会话可匹配，退而要求仅显式
+    //   UI 手动粘贴动作可触发（本命令仅由前端 OAuthLoginModal 的「手动完成登录」
+    //   按钮与回环监听器调用，二者均为显式登录动作），并落审计日志留痕
+    let is_refresh_direct = auth_code.is_none()
+        && params.get("loginTraceID").or_else(|| params.get("login_trace_id")).is_none()
+        && params.get("refreshToken").or_else(|| params.get("refresh_token")).is_some();
+    if is_refresh_direct {
+        if issued_state.is_some() {
+            return Err(
+                "OAuth 直传回调校验失败：本机存在在途登录会话，但回调未携带 loginTraceID，\
+                 无法确认与本机登录请求的对应关系（可能为伪造或重放），已拒绝——\
+                 请从「打开登录页」重新走一遍授权流程"
+                    .into(),
+            );
+        }
+        fs_utils::app_log(
+            &state.data_dir,
+            "OAuth 审计：refreshToken 直传回调（无在途会话，手动粘贴兜底路径）已受理",
+        );
     }
 
     // 无在途会话 fallback 设备入口一次性选定：会话快照的 device_id 优先，缺失时
@@ -876,12 +1194,10 @@ pub fn oauth_parse_callback(
     // exchange_code（分钟级网络调用）独立选定，期间重叠登录会话整体覆盖写入
     // LAST_OAUTH_STATE，绑定数分布变化会让两处选中不同设备 → 实际交换设备与
     // device_map 回写 / 刷新交换设备错配。选择是确定性的，同状态下结果一致，
-    // 去重仅消除窗口期漂移，行为不变
-    let fallback_device = LAST_OAUTH_STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    // 去重仅消除窗口期漂移，行为不变（device_id 改读入口快照，同一原子判定面）
+    let fallback_device = snapshot
         .as_ref()
-        .map(|p| p.device_id.clone())
+        .map(|(_, _, d)| d.clone())
         .unwrap_or_else(|| fallback_login_device_id(&state));
 
     let mut access_token = params
@@ -901,11 +1217,9 @@ pub fn oauth_parse_callback(
             let code = auth_code
                 .or_else(|| params.get("code").cloned())
                 .ok_or_else(|| "回调 URL 中缺少 authCodeInfo/refreshToken 参数".to_string())?;
-            let verifier = LAST_OAUTH_STATE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .map(|p| p.pkce_verifier.clone());
+            // PKCE verifier 改读入口快照（TOCTOU 修复同批）：原二次 lock 与并发
+            // 清空竞窗内会漏取 verifier 导致交换失败，快照面与 CSRF 判定一致
+            let verifier = snapshot.as_ref().map(|(_, v, _)| v.clone());
             // 会话设备优先（登录 URL 签发时轮转选定）；无在途会话（重启后粘贴回调）
             // 用入口一次性选定的 fallback_device（与尾部透传共用，见上）
             // host：授权页回传的 API 域（main.js 逆向：交换 URL = ${host}/trae/api/v3/oauth/ExchangeToken）
@@ -936,6 +1250,10 @@ pub fn oauth_parse_callback(
         // 会话设备透传给 oauth_login：刷新交换与 device_map 回写共用同一台
         //（与 AuthCode 交换共用入口选定值，防分钟级交换窗口内两处漂移）
         device_id: Some(fallback_device),
+        // 入口会话快照 state（loginTraceID）透传给 oauth_login：收尾 CAS 清理
+        //（docker 批审查修复）——仅当在途会话仍为本回调对应会话时才清空，
+        // 防分钟级交换窗口内误杀并发新签发的登录会话
+        login_trace_id: issued_state,
     })
 }
 
@@ -2161,10 +2479,31 @@ pub fn oauth_login(
     crate::commands::api_server::reload_pools_if_running(&state, &runtime);
 
     // 登录闭环完成：清理本机登录会话（PKCE verifier / loginTraceID / 会话设备），
-    // 防止会话状态跨登录残留被重放利用；失败路径不清理（用户可能重试粘贴回调）
+    // 防止会话状态跨登录残留被重放利用；失败路径不清理（用户可能重试粘贴回调）。
+    // CAS 清理（docker 批审查修复）：仅当在途会话仍是本回调对应会话（state 一致）
+    // 才清空——原无条件清空在分钟级交换窗口内会把并发新签发的登录会话一并清掉，
+    // 新回调落入无会话兜底、失去 CSRF/PKCE 校验防线。
+    // 粘贴兜底路径（回调发起时无会话，login_trace_id=None）同样不清（对抗审查修复）：
+    // 分钟级交换窗口内他人已签发新会话时，原 (Some, None)=>true 分支会把新会话清掉，
+    // 恰好绕过本 CAS 修复目标——粘贴兜底本就无会话可清，残留（若有）由新会话签发
+    // 时覆盖写入（oauth_get_login_url 整体 *guard = Some）自然收敛
     {
         let mut guard = LAST_OAUTH_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
+        let same_session = match (&*guard, callback_info.login_trace_id.as_deref()) {
+            (Some(pending), Some(trace)) => pending.state == trace,
+            // 回调发起时无在途会话（重启后粘贴兜底）：无可比对的会话身份，不清理
+            // ——宁留残留（被下次签发覆盖）勿误杀并发新会话
+            (Some(_), None) => false,
+            (None, _) => false,
+        };
+        if same_session {
+            *guard = None;
+        } else {
+            fs_utils::app_log(
+                &state.data_dir,
+                "OAuth 登录收尾：在途会话非本回调对应会话（已被新登录覆盖或粘贴兜底），跳过清理（CAS 保护并发会话）",
+            );
+        }
     }
 
     Ok(OAuthLoginResult {
@@ -2181,6 +2520,19 @@ pub fn oauth_login(
 #[cfg(test)]
 mod oauth_tests {
     use super::*;
+
+    /// 选择绑定数最少的凭证下标（并列取凭证表序靠前者，保证同状态选择稳定）。
+    /// 生产路径已内联进 select_unbound_credential（叠加负面标记过滤），此处仅供测试
+    fn select_credential_index(
+        creds: &[crate::icube_auth::DeviceCredential],
+        counts: &std::collections::HashMap<String, usize>,
+    ) -> Option<usize> {
+        creds
+            .iter()
+            .enumerate()
+            .min_by_key(|(i, c)| (counts.get(&c.device_id).copied().unwrap_or(0), *i))
+            .map(|(i, _)| i)
+    }
 
     /// 定级回归（2026-10-06 缺陷）：app.log 实测响应形态必须被识别为 code=20101，
     /// 且判为「服务端明确拒绝」——旧实现对同一响应恒判「无 Error 信封」，
@@ -2329,7 +2681,29 @@ mod oauth_tests {
         ]);
         let uids = vec![Some("u1".into()), Some("u2".into())];
         // 222 零绑定 → 直接用 222
-        assert_eq!(select_unbound_credential(&creds, &map, &uids), Some(1));
+        assert_eq!(
+            select_unbound_credential(&creds, &map, &uids, &std::collections::HashSet::new()),
+            Some(1)
+        );
+    }
+
+    /// issue #270：本地计数为 0 但已被负面标记（服务端确认绑定超限）的凭证跳过，
+    /// 全部凭证已标记 → None（调用方走 synthetic 生成路径）
+    #[test]
+    fn unbound_credential_skips_saturated_credential() {
+        let creds = vec![mk_cred("111"), mk_cred("222")];
+        let map: DeviceMap = DeviceMap::new();
+        let uids: Vec<Option<String>> = Vec::new();
+        let mut sat = std::collections::HashSet::new();
+        sat.insert("111".to_string());
+        // 222 未标记 → 仍可选 222
+        assert_eq!(select_unbound_credential(&creds, &map, &uids, &sat), Some(1));
+        sat.insert("222".to_string());
+        assert_eq!(select_unbound_credential(&creds, &map, &uids, &sat), None);
+        // 最低计数凭证被标记时不再回落其他已绑定凭证（保守走 synthetic）
+        let map2: DeviceMap = DeviceMap::from([("u1".to_string(), mk_entry("222"))]);
+        let uids2 = vec![Some("u1".into())];
+        assert_eq!(select_unbound_credential(&creds, &map2, &uids2, &sat), None);
     }
 
     /// 全部真实凭证已绑定 → None（调用方走 synthetic 生成路径）：
@@ -2342,11 +2716,19 @@ mod oauth_tests {
             ("u2".to_string(), mk_entry("111")),
         ]);
         let uids = vec![Some("u1".into()), Some("u2".into())];
-        assert_eq!(select_unbound_credential(&creds, &map, &uids), None);
+        assert_eq!(
+            select_unbound_credential(&creds, &map, &uids, &std::collections::HashSet::new()),
+            None
+        );
         // 无条目账号计入首凭证（历史行为），同样构成「已绑定」
         let map2: DeviceMap = DeviceMap::from([("u1".to_string(), mk_entry("111"))]);
         assert_eq!(
-            select_unbound_credential(&creds, &map2, &[Some("u1".into()), Some("u2".into())]),
+            select_unbound_credential(
+                &creds,
+                &map2,
+                &[Some("u1".into()), Some("u2".into())],
+                &std::collections::HashSet::new()
+            ),
             None
         );
     }
@@ -2359,7 +2741,7 @@ mod oauth_tests {
         // u1 绑定 synthetic（设备 999），不在真实凭证表 → 归首凭证
         let map: DeviceMap = DeviceMap::from([("u1".to_string(), mk_entry("999888888888888"))]);
         assert_eq!(
-            select_unbound_credential(&creds, &map, &[Some("u1".into())]),
+            select_unbound_credential(&creds, &map, &[Some("u1".into())], &std::collections::HashSet::new()),
             None
         );
     }
@@ -2369,7 +2751,7 @@ mod oauth_tests {
     fn unbound_credential_none_without_creds() {
         let creds: Vec<crate::icube_auth::DeviceCredential> = Vec::new();
         assert_eq!(
-            select_unbound_credential(&creds, &DeviceMap::new(), &[]),
+            select_unbound_credential(&creds, &DeviceMap::new(), &[], &std::collections::HashSet::new()),
             None
         );
     }

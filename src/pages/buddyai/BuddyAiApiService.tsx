@@ -55,11 +55,25 @@ export default function BuddyAiApiService() {
   const [aiConcurrency, setAiConcurrency] = useState(1);
   const [aiSessionTtl, setAiSessionTtl] = useState(1800);
   const [aiHedgeMs, setAiHedgeMs] = useState(8000);
+  // buddy-ai 池保留积分显式值（issue #91 per-pool 化）：null = 跟随全局 dispatch_policy，
+  // 随调度参数 onBlur 保存；全局值仅作回显兜底与文案提示
+  const [aiReserveCredits, setAiReserveCredits] = useState<number | null>(null);
+  const [reserveCreditsGlobal, setReserveCreditsGlobal] = useState<number | null>(null);
+  // 加载自后端的显式值快照（审查 N3 修复）：pool_set 的 None = 保留原值语义下，
+  // onBlur 保存链对 null（清空/跟随全局）不传键 = DB 旧显式值清不掉——保存时
+  // 判定「编辑态 null + DB 显式值在位」→ 追加 poolReserveReset 真清除
+  const loadedAiReserveRef = useRef<number | null>(null);
   const [flags, setFlags] = useState<{
     buddyAiEnabled: boolean;
     buddyAiStickyEnabled: boolean;
     buddyAiPoolStickyTtlSecs?: number;
   }>({ buddyAiEnabled: false, buddyAiStickyEnabled: false });
+  // flags 实时镜像（docker 批审查修复，并发回退）：onBlur 保存链此前用渲染期闭包
+  // flags 快照构造 payload——reset 在途（网络往返）期间用户并发改过其他调度参数时，
+  // 补发的 saveFlags 会用陈旧 flags 整包提交，把并发已落库的字段整包回退。
+  // 每次渲染同步 ref，补发/保存 payload 一律从 flagsRef.current 构造
+  const flagsRef = useRef(flags);
+  flagsRef.current = flags;
   const [poolTtl, setPoolTtl] = useState(0);
   // 每日定时同步目录（存 app Settings，即改即存）
   const [catalogTask, setCatalogTask] = useState({ enabled: true, hhmm: '05:55' });
@@ -92,6 +106,11 @@ export default function BuddyAiApiService() {
   // 保存请求序号守卫（审查 #6，与 ResourceSummary F2 同类竞态）：连续保存时旧请求
   // 慢败返回，陈旧快照回滚会覆盖其后已成功保存的字段并可能经下次 onBlur 写回后端
   const saveSeqRef = useRef(0);
+  // reserve 保存序号守卫（docker 批审查修复）：poolReserveReset/poolSet 乱序时旧
+  // 响应不得写基线 ref 或恢复 prevRef（与 saveSeqRef 同范式，独立计数防串扰）
+  const reserveSaveSeqRef = useRef(0);
+  // reset 按钮 in-flight 状态（docker 批审查修复）：并发禁用按钮，防与保存链交错
+  const [reserveSaving, setReserveSaving] = useState(false);
   // refresh 序号守卫（2026-11-20 审查修复，Medium）：savePool 结束后的 refresh() 与
   // 用户点「刷新」或挂载 effect 并发时，两个 Promise.all 乱序 resolve，旧快照
   // （含旧 pool、旧 pendingEnabled 清空）覆盖新快照——保存后列表回跳旧 disabled 态
@@ -147,13 +166,24 @@ export default function BuddyAiApiService() {
         setAiConcurrency(pf.buddy_ai_account_concurrency_limit ?? 1);
         setAiSessionTtl(pf.buddy_ai_sticky_ttl_secs ?? 1800);
         setAiHedgeMs(pf.buddy_ai_hedge_threshold_ms ?? 8000);
+        // buddy-ai 池保留积分回显（issue #91 per-pool 化）：null = 跟随全局
+        setAiReserveCredits(pf.buddy_ai_reserve_credits ?? null);
+        loadedAiReserveRef.current = pf.buddy_ai_reserve_credits ?? null;
+        // onBlur 去重基线：显式值落库值即基线；null（跟随全局）时 onBlur 由
+        // 「未编辑不保存」守卫拦截，基线取 NaN 永不匹配（对齐本页 savedParamsRef 范式）
         savedParamsRef.current = {
           concurrency: pf.buddy_ai_account_concurrency_limit ?? 1,
           poolTtl: pf.buddy_ai_pool_sticky_ttl_secs ?? 0,
           sessionTtl: pf.buddy_ai_sticky_ttl_secs ?? 1800,
           hedge: pf.buddy_ai_hedge_threshold_ms ?? 8000,
+          reserve: pf.buddy_ai_reserve_credits ?? Number.NaN,
         };
       }
+      // 全局默认保留积分（issue #91 per-pool 化）：仅作回显兜底与文案提示
+      api.apiServer
+        .dispatchPolicyGet()
+        .then((p) => setReserveCreditsGlobal(p.reserve_credits))
+        .catch(() => {});
     } finally {
       // 仅当前序号才收 loading（过期请求早退时不抢最新请求的进行中态）
       if (seq === refreshSeqRef.current) setLoading(false);
@@ -255,19 +285,30 @@ export default function BuddyAiApiService() {
     buddyAiHedgeThresholdMs?: number;
     buddyAiGroupIds?: string[];
     buddyAiTagIds?: string[];
+    /** buddy-ai 池保留积分显式值（issue #91 per-pool 化，0 = 关闭本池过滤）。
+     * 注意：本键仅存在于 next 入参（payload 源），不属于 flags state 声明形状——
+     * 保留积分编辑态独立维护在 aiReserveCredits state（见 onBlur 保存点） */
+    buddyAiReserveCredits?: number;
   }) => {
     if (!pool) {
       pushToast('error', '池配置未加载，无法保存（请先刷新重试）');
       return false;
     }
+    // 游离键剥离（docker 批审查修复，H2）：构造 payload 前解构剥离
+    // buddyAiReserveCredits——原乐观更新 setFlags(next) 把该键混进 flags state，
+    // 此后任意开关/TTL 保存经 {...flags, ...} 展开都会把残留的旧 reserve 值随
+    // payload 静默写回 DB（「恢复跟随全局」后再切任一开关即复现）。
+    // reserve 仅由 onBlur 保存点显式携带进 payload
+    const { buddyAiReserveCredits: _reserveOverride, ...flagsPatch } = next;
     // 序号守卫（F2 同范式）：仅最新一次请求允许回滚/saving 复位，乱序旧失败不得
     // 用陈旧快照覆盖其后已成功保存的字段
     const seq = ++saveSeqRef.current;
     setSaving(true);
     // 乐观更新（审查 P2：原在 await 之后 setFlags，保存进行中（≥400ms）再点
-    // 另一个开关会基于旧 flags 快照提交，把第一次改动静默回退）
-    const prev = flags;
-    setFlags(next);
+    // 另一个开关会基于旧 flags 快照提交，把第一次改动静默回退）——只更新
+    // flagsPatch 声明形状键，游离键不入 state
+    const prev = flagsRef.current;
+    setFlags(flagsPatch);
     try {
       await withMinDelay(
         api.apiServer.poolSet(pool.enabled_uids, pool.strategy, pool.group_ids, next),
@@ -277,6 +318,16 @@ export default function BuddyAiApiService() {
         'success',
         next.buddyAiEnabled ? 'buddy-ai 国际档已开启（独立池参与调度）' : '已保存 buddy-ai 调度配置',
       );
+      // 保存后回读池快照（第4轮审查 H-1，对齐其余四页）：payload 无条件整包回传
+      // 加载时的 enabled_uids/strategy/group_ids，页面停留期间他端（全局 API 管理
+      // 弹窗等）改动 Trae 池白名单/策略/分组时，旧快照回传会静默回退且无自愈——
+      // 成功后立即同步最新快照收窄窗口。仅保鲜 pool state（flags/ref/编辑态不动，
+      // 回读不覆盖用户输入本意）
+      try {
+        setPool(await api.apiServer.poolList());
+      } catch {
+        /* 快照同步失败不阻塞保存结果，下次刷新自愈 */
+      }
       return true;
     } catch (err) {
       if (seq === saveSeqRef.current) {
@@ -284,7 +335,7 @@ export default function BuddyAiApiService() {
         // state 仅回滚本次 patch 键，避免连带抹掉并发已成功落库的其他字段
         setFlags((cur) => {
           const revert = { ...cur };
-          for (const k of Object.keys(next) as Array<keyof typeof next>) {
+          for (const k of Object.keys(flagsPatch) as Array<keyof typeof flagsPatch>) {
             (revert as Record<string, unknown>)[k] = prev[k as keyof typeof prev];
           }
           return revert;
@@ -417,7 +468,7 @@ export default function BuddyAiApiService() {
             <button
               className="btn-outline ml-auto shrink-0 !px-2 !py-0.5 text-xs"
               disabled={saving}
-              onClick={() => void saveFlags({ ...flags, buddyAiEnabled: true })}
+              onClick={() => void saveFlags({ ...flagsRef.current, buddyAiEnabled: true })}
             >
               一键开启国际档
             </button>
@@ -522,7 +573,7 @@ export default function BuddyAiApiService() {
                           // 审查修复（L28）：调用前捕获快照，保存失败按 patch 回滚乐观高亮
                           const prev = poolGroupScope;
                           setPoolGroupScope(next);
-                          void saveFlags({ ...flags, buddyAiGroupIds: next }).then((ok) => {
+                          void saveFlags({ ...flagsRef.current, buddyAiGroupIds: next }).then((ok) => {
                             if (!ok) setPoolGroupScope(prev);
                           });
                         }}
@@ -538,7 +589,7 @@ export default function BuddyAiApiService() {
                         // 审查修复（L28）：调用前捕获快照，保存失败按 patch 回滚乐观高亮
                         const prev = poolGroupScope;
                         setPoolGroupScope([]);
-                        void saveFlags({ ...flags, buddyAiGroupIds: [] }).then((ok) => {
+                        void saveFlags({ ...flagsRef.current, buddyAiGroupIds: [] }).then((ok) => {
                           if (!ok) setPoolGroupScope(prev);
                         });
                       }}
@@ -570,7 +621,7 @@ export default function BuddyAiApiService() {
                             // 审查修复（L28）：调用前捕获快照，保存失败按 patch 回滚乐观高亮
                             const prev = poolTagScope;
                             setPoolTagScope(next);
-                            void saveFlags({ ...flags, buddyAiTagIds: next }).then((ok) => {
+                            void saveFlags({ ...flagsRef.current, buddyAiTagIds: next }).then((ok) => {
                               if (!ok) setPoolTagScope(prev);
                             });
                           }}
@@ -586,7 +637,7 @@ export default function BuddyAiApiService() {
                         // 审查修复（L28）：调用前捕获快照，保存失败按 patch 回滚乐观高亮
                         const prev = poolTagScope;
                         setPoolTagScope([]);
-                        void saveFlags({ ...flags, buddyAiTagIds: [] }).then((ok) => {
+                        void saveFlags({ ...flagsRef.current, buddyAiTagIds: [] }).then((ok) => {
                           if (!ok) setPoolTagScope(prev);
                         });
                       }}
@@ -676,7 +727,7 @@ export default function BuddyAiApiService() {
                   type="checkbox"
                   className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-brand-600 focus:ring-brand-500"
                   checked={flags.buddyAiEnabled}
-                  onChange={(e) => void saveFlags({ ...flags, buddyAiEnabled: e.target.checked })}
+                  onChange={(e) => void saveFlags({ ...flagsRef.current, buddyAiEnabled: e.target.checked })}
                 />
                 <span className="min-w-0">
                   <span className="block text-xs text-slate-700 dark:text-zinc-200">启用 buddy-ai 国际档</span>
@@ -693,7 +744,7 @@ export default function BuddyAiApiService() {
                   type="checkbox"
                   className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-brand-600 focus:ring-brand-500"
                   checked={flags.buddyAiStickyEnabled}
-                  onChange={(e) => void saveFlags({ ...flags, buddyAiStickyEnabled: e.target.checked })}
+                  onChange={(e) => void saveFlags({ ...flagsRef.current, buddyAiStickyEnabled: e.target.checked })}
                 />
                 <span className="min-w-0">
                   <span className="block text-xs text-slate-700 dark:text-zinc-200">buddy-ai 会话粘性</span>
@@ -912,7 +963,8 @@ export default function BuddyAiApiService() {
                             // 保存成功才记入 ref，失败时下次失焦自动重试
                             void (async () => {
                               if (savedParamsRef.current[item.key] === clamped) return;
-                              const ok = await saveFlags({ ...flags, ...item.save(clamped) });
+                              // flagsRef.current：不从渲染期闭包 flags 构造，防并发改动被陈旧快照整包回退
+                              const ok = await saveFlags({ ...flagsRef.current, ...item.save(clamped) });
                               if (ok) savedParamsRef.current[item.key] = clamped;
                             })();
                           }}
@@ -923,6 +975,157 @@ export default function BuddyAiApiService() {
                     <p className="mt-1 text-[11px] leading-4 text-slate-400 dark:text-zinc-500">{item.desc}</p>
                   </div>
                 ))}
+                {/* 账号保留剩余积分（issue #91 per-pool 化）：onBlur 即存，null=跟随全局 */}
+                <div className="rounded-md px-1.5 py-1.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-xs text-slate-700 dark:text-zinc-200">账号保留剩余积分</span>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        className="w-24 rounded-md border border-slate-200 bg-transparent px-2 py-1 text-right text-xs tabular-nums focus:border-brand-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900"
+                        min={0}
+                        step={1}
+                        value={aiReserveCredits ?? reserveCreditsGlobal ?? 50}
+                        onChange={(e) =>
+                          // 清空 = 回置「跟随全局」而非误落 0（0 = 关闭本池过滤）；统一取整
+                          setAiReserveCredits(
+                            e.target.value === '' ? null : Math.max(0, Math.round(Number(e.target.value) || 0)),
+                          )
+                        }
+                        onBlur={() => {
+                          // 未编辑（仍为 null = 跟随全局）不保存：路过点击输入框不得把
+                          // 「跟随全局」静默固化成显式值（对齐本页 savedParamsRef 范式）
+                          if (aiReserveCredits === null) {
+                            // 审查 N3 修复：清空输入（null）且 DB 仍有旧显式值时，
+                            // onBlur 是唯一保存时机——追加 poolReserveReset 真清除
+                            //（pool_set 不传键 = None = 保留原值，清空永远清不掉）
+                            if (loadedAiReserveRef.current !== null) {
+                              // fire 前提交清除语义（docker 批审查修复，H1/M2）：先捕获
+                              // prevRef → 置 loadedAiReserveRef.current = null → 再发
+                              // reset——原实现 reset 返回后才判定 ref===null，本地快照
+                              // ref 仍持旧值恒走「写回旧值」分支，清空被静默撤销
+                              //（DB 保留显式值、UI 显示跟随全局）且每次 blur 重复
+                              // reset+写回循环
+                              const prevRef = loadedAiReserveRef.current;
+                              loadedAiReserveRef.current = null;
+                              // 基线失效同步提交（第4轮审查 FM-1）：fire 前置 NaN——
+                              // 仅置 ref 不动 savedParamsRef 时，reset 往返窗口内用户
+                              // 重输同值会被编辑分支「未编辑」守卫拦截不发 poolSet，
+                              // reset 响应又因序号前进被丢弃 → DB=None、UI=V 分叉且
+                              // 永不自愈（与按钮成功分支置 NaN 口径对齐；副作用仅
+                              // reset 失败路径下次编辑多一次幂等写）
+                              savedParamsRef.current.reserve = Number.NaN;
+                              // reserve 保存序号守卫（docker 批审查修复）：快速
+                              // blur+save 乱序时旧响应不得把基线 ref 与 DB 双双
+                              // 停在旧值——仅最新序号允许写基线/恢复
+                              const seq = ++reserveSaveSeqRef.current;
+                              void (async () => {
+                                try {
+                                  const g = await api.apiServer.poolReserveReset('buddy-ai');
+                                  if (seq !== reserveSaveSeqRef.current) return;
+                                  // 乱序收敛（审查 N3 补充）：reset 在途时用户已重新输入
+                                  // 并失焦保存（loadedAiReserveRef 已更新为新值）——本次
+                                  // reset 结果作废，把最新编辑值补发落库，否则会把刚存的
+                                  // 显式值清掉、UI 与 DB 分叉
+                                  if (loadedAiReserveRef.current === null) {
+                                    // reset 成功基线失效（M2）：置 NaN 防用户再输同值被
+                                    // 「未编辑」守卫拦截不保存 → DB=全局、UI=X 分叉
+                                    savedParamsRef.current.reserve = Number.NaN;
+                                    setReserveCreditsGlobal(g);
+                                    pushToast('success', `BuddyAI 国际池保留积分已恢复跟随全局（当前全局 ${g}）`);
+                                  } else {
+                                    const latest = loadedAiReserveRef.current;
+                                    const ok = await saveFlags({
+                                      ...flagsRef.current,
+                                      buddyAiReserveCredits: latest,
+                                    });
+                                    if (ok && seq === reserveSaveSeqRef.current) {
+                                      savedParamsRef.current.reserve = latest;
+                                    }
+                                  }
+                                } catch (err) {
+                                  // 失败恢复基线：仅当 ref 仍为 null（用户未并发输入
+                                  // 新值）才回滚 prevRef，防覆盖用户 reset 在途的新输入
+                                  if (seq === reserveSaveSeqRef.current && loadedAiReserveRef.current === null) {
+                                    loadedAiReserveRef.current = prevRef;
+                                  }
+                                  // toast 同受 seq 守卫（对抗审查修复）：陈旧 reset 失败
+                                  // 提示不得在用户后续操作已成功后延迟弹出
+                                  if (seq === reserveSaveSeqRef.current) {
+                                    pushToast('error', `清除保留积分显式值失败：${String(err)}`);
+                                  }
+                                }
+                              })();
+                            }
+                            return;
+                          }
+                          const clamped = Math.max(0, Math.round(aiReserveCredits));
+                          setAiReserveCredits(clamped);
+                          loadedAiReserveRef.current = clamped;
+                          void (async () => {
+                            // 「未编辑」守卫先于 seq 自增（第4轮审查 FL-1）：守卫提前
+                            // return（本次 blur 无保存动作）不得前进序号——否则按钮
+                            // reset 在途时 focus+blur 略过输入框即作废 reset 成功分支
+                            //（UI/DB 分叉且无提示）；守卫命中不参与序号竞争
+                            if (savedParamsRef.current.reserve === clamped) return;
+                            const seq = ++reserveSaveSeqRef.current;
+                            // flagsRef.current（docker 批审查修复）：不从渲染期闭包
+                            // flags 构造，防 reset 在途期间并发改动被陈旧快照整包回退
+                            const ok = await saveFlags({
+                              ...flagsRef.current,
+                              buddyAiReserveCredits: clamped,
+                            });
+                            if (ok && seq === reserveSaveSeqRef.current) savedParamsRef.current.reserve = clamped;
+                          })();
+                        }}
+                      />
+                      <span className="w-8 shrink-0 text-[11px] text-slate-400">积分</span>
+                      {aiReserveCredits !== null && (
+                        <button
+                          type="button"
+                          className="text-[11px] text-slate-400 hover:text-brand-500 disabled:cursor-not-allowed disabled:opacity-50"
+                          title="立即清除本池显式值，恢复跟随全局默认"
+                          // 并发禁用（docker 批审查修复）：与 in-flight 保存并发时旧
+                          // 显式值可覆盖刚落库的值；reserveSaving 置位期间禁点
+                          disabled={reserveSaving || saving}
+                          onClick={() => {
+                            const seq = ++reserveSaveSeqRef.current;
+                            setReserveSaving(true);
+                            void (async () => {
+                              try {
+                                const g = await api.apiServer.poolReserveReset('buddy-ai');
+                                if (seq !== reserveSaveSeqRef.current) return;
+                                setAiReserveCredits(null);
+                                loadedAiReserveRef.current = null;
+                                savedParamsRef.current.reserve = Number.NaN;
+                                setReserveCreditsGlobal(g);
+                                pushToast('success', `BuddyAI 国际池保留积分已恢复跟随全局（当前全局 ${g}）`);
+                              } catch (err) {
+                                if (seq === reserveSaveSeqRef.current) {
+                                  pushToast('error', `清除失败：${String(err)}`);
+                                }
+                              } finally {
+                                // 无条件复位（对抗审查修复）：reserveSaving 归按钮所有，
+                                // 若带 seq 守卫，按钮 reset 在途时用户 blur 触发保存链使
+                                // seq 前进，旧响应返回后守卫失败跳过复位 → 按钮永久禁用
+                                // 直到刷新。seq 守卫仅保留给业务 state 写入
+                                setReserveSaving(false);
+                              }
+                            })();
+                          }}
+                        >
+                          恢复跟随全局
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <p className="mt-1 text-[11px] leading-4 text-slate-400 dark:text-zinc-500">
+                    剩余积分低于或等于该值的账号暂停参与 buddy-ai 池调度；0 = 关闭
+                    {aiReserveCredits === null && reserveCreditsGlobal !== null
+                      ? `（未单独设置，当前跟随全局 ${reserveCreditsGlobal}）`
+                      : ''}
+                  </p>
+                </div>
               </div>
             </div>
             <div className="mt-3 rounded-md bg-slate-50 px-3 py-2 text-[11px] leading-4 text-slate-500 dark:bg-zinc-900 dark:text-zinc-400">

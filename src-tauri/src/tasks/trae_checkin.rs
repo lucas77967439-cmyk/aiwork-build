@@ -42,14 +42,11 @@ const CLAIM_REWARD_KEYS: [&str; 10] = [
     "gained", "credits", "amount",
 ];
 
-/// 单轮结果（供命令层重试编排消费）：per-uid 最终状态与失败类型。
-/// statuses: uid -> success/already/fail；error_types: 仅失败且分类非 Unknown 时登记
-///（SessionDead=JWT 被吊销为永久失效，AuthRejected=服务端拒绝认证（#128）同为永久，
-/// DeviceSigned=设备当日去重次日解除，重试轮据此排除）。
+/// 单轮结果（供命令层重试编排消费）：per-uid 最终状态。statuses: uid ->
+/// success/already/fail（失败类型经事件 error_type 字段外传，命令层自建表登记）。
 #[derive(Default)]
 pub struct RoundOutcome {
     pub statuses: HashMap<String, &'static str>,
-    pub error_types: HashMap<String, String>,
 }
 
 // ── HTTP 层（对齐 python _build_headers / _http_post）──────────────────────
@@ -157,18 +154,22 @@ fn get_device_for(state: &AppState, uid: &str) -> DeviceEntry {
 
 // ── status 预检 / claim（对齐 python status_check / _signin_request）────────
 
+/// 「设备绑定数已达上限」类服务端错误特征（issue #76 转译 / issue #270 负面标记共用）：
+/// 特征词必须是设备绑定上限消息的完整短语——「已达上限」「账户数量」单独出现
+/// 是「使用额度已达上限」等非设备绑定类错误的子串，过宽会误判。
+pub(crate) fn is_device_limit_message(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    message.contains("绑定的账户数量已达上限")
+        || lower.contains("device limit")
+        || lower.contains("bound to this device")
+}
+
 /// 识别「设备绑定数已达上限」类服务端错误并转译为可操作引导（issue #76）：
 /// 服务端按 device_id 统计账号绑定数，超限后该设备上新登录的账号能换到 token
 /// 但使用类接口（签到/积分查询）全拒。命中特征词时在原文后追加解决路径，
 /// 否则原样透传。未识别（上游改文案）时不影响原始错误可见性。
 pub fn humanize_device_limit(message: &str) -> String {
-    let lower = message.to_lowercase();
-    // 特征词必须是设备绑定上限消息的完整短语：「已达上限」「账户数量」单独出现
-    // 是「使用额度已达上限」等非设备绑定类错误的子串，过宽会误追加重新登录引导
-    let hit = message.contains("绑定的账户数量已达上限")
-        || lower.contains("device limit")
-        || lower.contains("bound to this device");
-    if !hit {
+    if !is_device_limit_message(message) {
         return message.to_string();
     }
     format!(
@@ -288,6 +289,8 @@ fn status_check(
     let credits = find_payload_field(&data, "credits").and_then(as_int_tolerant);
     let msg = data.get("message").and_then(Value::as_str).unwrap_or("").to_string();
     if code != Some(0) {
+        // issue #270：命中设备绑定上限时把本次请求设备记入负面标记，OAuth 轮转跳过
+        crate::commands::oauth::note_device_limit_hit(state, &dev.device_id, &msg);
         return StatusOutcome {
             ok: false,
             checked_in,
@@ -321,11 +324,14 @@ fn signin_request(
     match body.filter(|b| b.is_object()) {
         Some(data) => {
             let code = data.get("code").and_then(Value::as_i64);
-            let msg = data
-                .get("message")
-                .and_then(Value::as_str)
-                .map(humanize_checkin_error)
-                .unwrap_or_else(|| format!("HTTP {status}"));
+            let raw_msg = data.get("message").and_then(Value::as_str).unwrap_or("");
+            // issue #270：命中设备绑定上限时把本次请求设备记入负面标记，OAuth 轮转跳过
+            crate::commands::oauth::note_device_limit_hit(state, &dev.device_id, raw_msg);
+            let msg = if raw_msg.is_empty() {
+                format!("HTTP {status}")
+            } else {
+                humanize_checkin_error(raw_msg)
+            };
             (code == Some(0), msg, code, status, Some(data))
         }
         None => {
@@ -414,6 +420,10 @@ fn save_cooldown(state: &AppState, uid: &str, error_type: &str, cooldown_seconds
         let _ = crate::store::docs::account_cooldowns_save(&store, &data);
         return;
     }
+    // 取时统一（docker 批审查修复）：now 在分支前取一次——原 PlanLimit 分支内取
+    // 第一次、until 行取第二次，两次之间跨过次日 04:00 翻牌点时 until 会多锁几毫秒，
+    // 与「取早」修复语义相悖（深夜白锁到 10:39）
+    let now = chrono::Utc::now().timestamp();
     let entry = if cooldown_seconds == -1 {
         CooldownEntry { error_type: error_type.into(), until: 9_999_999_999, reason: reason.into(), error_count: 0 }
     } else if error_type == "Server" || error_type == "Client" {
@@ -423,15 +433,24 @@ fn save_cooldown(state: &AppState, uid: &str, error_type: &str, cooldown_seconds
         } else {
             CooldownEntry {
                 error_type: error_type.into(),
-                until: chrono::Utc::now().timestamp() + cooldown_seconds,
+                until: now + cooldown_seconds,
                 reason: reason.into(),
                 error_count: 0,
             }
         }
     } else {
+        // PlanLimit 对齐池侧口径（2026-12 审查问题8）：min(12h, 次日北京 04:00)
+        // 取早——深夜（如 22:39）命中 12h 会锁到次日 10:39，翻牌点（额度次日
+        // 04:00 重置，pool.rs next_0400 同源固定 UTC+8）后仍被挡在冷却外白等；
+        // 白天命中 12h 更早维持原时长。DeviceSigned 已单独拨明日 00:05 不受影响
+        let secs = if error_type == "PlanLimit" {
+            cooldown_seconds.min(crate::api_server::pool::next_0400(now) - now)
+        } else {
+            cooldown_seconds
+        };
         CooldownEntry {
             error_type: error_type.into(),
-            until: chrono::Utc::now().timestamp() + cooldown_seconds,
+            until: now + secs,
             reason: reason.into(),
             error_count: 0,
         }
@@ -688,6 +707,7 @@ pub fn run_round(
             emit(&json!({
                 "type": "account", "index": idx, "user_id": uid, "name": name,
                 "status": "fail", "message": "未配置 jwt",
+                "error_type": "NoJwt", "cooldown_until": 9_999_999_999i64,
             }));
             round_names.insert(uid.clone(), name.clone());
             outcome.statuses.insert(uid, "fail");
@@ -812,7 +832,6 @@ pub fn run_round(
                 emit_error_type = Some(error_type);
                 let cd = crate::store::docs::account_cooldowns_load(&crate::store::db(&state.data_dir));
                 emit_cooldown_until = cd.cooldowns.get(&uid_str).map(|e| e.until).or(Some(0));
-                outcome.error_types.insert(uid_str.clone(), error_type.to_string());
             }
             failed += 1;
         }

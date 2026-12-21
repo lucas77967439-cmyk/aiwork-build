@@ -5,6 +5,7 @@ import { Badge } from '../../components/ui';
 import { api } from '../../lib/tauri';
 import { useAppStore } from '../../store';
 import type { AppLocate, DoubaoRenewSummary } from '../../types';
+import { RENEW_STATUS_LABEL } from '../../lib/doubaoRenewStatus';
 
 /** 豆包环境配置：两列布局（对齐 Trae 环境配置页）——
  *  左列「通用配置」（应用位置 / 快照设置 / 接口端点），右列「任务配置」（会话保活 / 额度巡检 / 每日签到）。 */
@@ -725,7 +726,7 @@ export default function DoubaoSettings() {
                   <div className="max-h-40 space-y-0.5 overflow-auto font-mono text-xs text-slate-500 dark:text-zinc-400">
                     {summary.accounts.map((a) => (
                       <div key={a.user_id}>
-                        {a.user_id}: {a.status}
+                        {a.user_id}: {RENEW_STATUS_LABEL[a.status] ?? a.status}
                         {a.detail ? `（${a.detail}）` : ''}
                         {a.renewed ? ' · 已续期' : ''}
                       </div>

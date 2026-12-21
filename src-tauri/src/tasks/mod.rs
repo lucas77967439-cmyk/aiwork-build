@@ -193,6 +193,7 @@ pub fn doubao_keepalive_skip_reason(state: &AppState) -> Option<String> {
         include_indexeddb: false,
         expected_current_uid: String::new(),
         machine_id_override: None,
+        device_id_override: None,
         data_dir: state.data_dir.clone(),
     };
     let mut sess = crate::switcher::Session::new(&args);
@@ -290,7 +291,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                 &roster,
             ) {
                 if plan.due.is_empty() {
-                    skip = Some(crate::tasks::random_checkin::skip_payload("豆包", &plan));
+                    skip = Some(crate::tasks::random_checkin::skip_payload("豆包", &plan, plan.pending_cooldown));
                 } else {
                     uids_filter = Some(plan.due);
                 }
@@ -355,7 +356,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                 &roster,
             ) {
                 if plan.due.is_empty() {
-                    skip = Some(crate::tasks::random_checkin::skip_payload("WorkBuddy", &plan));
+                    skip = Some(crate::tasks::random_checkin::skip_payload("WorkBuddy", &plan, plan.pending_cooldown));
                 } else {
                     opts.uids = plan.due;
                 }
@@ -431,7 +432,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                 &roster,
             ) {
                 if plan.due.is_empty() {
-                    skip = Some(crate::tasks::random_checkin::skip_payload("Qoder", &plan));
+                    skip = Some(crate::tasks::random_checkin::skip_payload("Qoder", &plan, plan.pending_cooldown));
                 } else {
                     opts.uids = plan.due;
                 }
@@ -515,7 +516,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                 &roster,
             ) {
                 if plan.due.is_empty() {
-                    skip = Some(crate::tasks::random_checkin::skip_payload("CodeArts", &plan));
+                    skip = Some(crate::tasks::random_checkin::skip_payload("CodeArts", &plan, plan.pending_cooldown));
                 } else {
                     opts.user_ids = Some(plan.due);
                 }
@@ -597,7 +598,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                     &roster,
                 ) {
                     if plan.due.is_empty() {
-                        skip = Some(crate::tasks::random_checkin::skip_payload("Buddy 国际版", &plan));
+                        skip = Some(crate::tasks::random_checkin::skip_payload("Buddy 国际版", &plan, plan.pending_cooldown));
                     } else {
                         uids_filter = Some(plan.due);
                     }
@@ -668,10 +669,23 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                     &uids,
                 ) {
                     if plan.due.is_empty() {
-                        skip = Some(crate::tasks::random_checkin::skip_payload("Trae", &plan));
+                        skip = Some(crate::tasks::random_checkin::skip_payload("Trae", &plan, plan.pending_cooldown));
                     } else {
                         let due: std::collections::HashSet<&str> =
                             plan.due.iter().map(|s| s.as_str()).collect();
+                        // 空 uid 账号无法进入随机规划（uids 提取时已过滤），retain
+                        // 会把它们静默剔出本轮——落 app_log 留痕，避免「账号存在但
+                        // 永不被 CLI 随机签到」无观测
+                        let empty_uid = round_accounts
+                            .iter()
+                            .filter(|a| a.user_id.as_deref().map(str::is_empty).unwrap_or(true))
+                            .count();
+                        if empty_uid > 0 {
+                            crate::fs_utils::app_log(
+                                &state.data_dir,
+                                &format!("[CLI trae-checkin] {empty_uid} 个账号缺少 uid，无法参与随机签到规划，本轮跳过（请在账号管理补全 uid）"),
+                            );
+                        }
                         round_accounts.retain(|a| {
                             a.user_id.as_deref().map(|u| due.contains(u)).unwrap_or(false)
                         });
@@ -705,6 +719,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                         include_indexeddb: false,
                         expected_current_uid: String::new(),
                         machine_id_override: None,
+                        device_id_override: None,
                         data_dir: state.data_dir.clone(),
                     },
                     &sink,
