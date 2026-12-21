@@ -989,6 +989,14 @@ pub fn classify_solo_error(code: i64, msg: &str) -> ErrKind {
     if is_paid_restricted_error(msg) {
         return ErrKind::PaidRestricted;
     }
+    // 上游英文限流文案（HTTP 200 + "exceeded the rate limit"）：请求级错误，
+    // 不是账号质量问题。旧口径被下方宽泛 contains("exceeded")/"rate" 命中 →
+    // 60s SoftRate 账号冷却；专一 Key 绑定账号被冷却后整条通道 503
+    // no_healthy_account，三账号同时命中时逐个打冷却形成循环（2026-12-22 实测）。
+    // 归 None 透传上游限流文案、不冷却账号，由客户端按限流重试/退避。
+    if msg_lower.contains("rate limit") || msg_lower.contains("rate-limit") {
+        return ErrKind::None;
+    }
     // 4008: 请求频率超限（quota exceeded）→ 60 秒短冷却，避免误杀
     if code == 4008
         || msg_lower.contains("quota")
@@ -1389,6 +1397,26 @@ mod classify_tests {
             ErrKind::PaidRestricted
         );
         // 对照：无付费短语的 exceeded 报文仍按既有口径归 SoftRate
+        assert_eq!(classify_solo_error(4008, "quota exceeded"), ErrKind::SoftRate);
+    }
+
+    /// 2026-12-22：HTTP 200 + 上游英文限流文案归请求级错误（不冷却账号）。
+    /// 旧口径被宽泛 contains("exceeded")/"rate" 命中 → 60s SoftRate 冷却，
+    /// 专一 Key 账号冷却后整条通道 503 no_healthy_account（实测）。
+    #[test]
+    fn t04c_solo_english_rate_limit_is_request_level() {
+        assert_eq!(
+            classify_solo_error(
+                0,
+                "We're sorry, your requests have exceeded the rate limit. Please wait and try again later."
+            ),
+            ErrKind::None
+        );
+        assert_eq!(
+            classify_solo_error(0, "rate limit exceeded"),
+            ErrKind::None
+        );
+        // 对照：中文/配额类限流仍按既有口径 SoftRate
         assert_eq!(classify_solo_error(4008, "quota exceeded"), ErrKind::SoftRate);
     }
 
