@@ -270,6 +270,10 @@ pub enum DispatchError {
     /// 响应层硬编码 "buddy"，buddy-ai/qoder 的模型级 429 在用量看板与
     /// app_log 中归因失真
     ModelCooling(i64, TargetPool),
+    /// issue #289：模型级冷却 + 最近归因（Qoder 池）。.2 = (成因 kind, 摘要,
+    /// 时刻)——响应文案据此区分「上游排队/限流」「上游 5xx」「首字超时」，
+    /// 用户不再对着裸 429 猜工具是否坏了；归因缺失（旧条目/探测前）时 None
+    ModelCoolingWithCause(i64, TargetPool, Option<(String, String, String)>),
     /// 首选（唯一可用）池耗尽：无健康账号 / 全冷却。
     /// .1 = 候选链摘要（issue #186：逐池失败原因，形如
     /// `buddy=no_healthy_account,trae=no_healthy_account`，仅 resolve_target
@@ -901,10 +905,20 @@ pub fn resolve_target(
         .get(&canonical)
         .and_then(|l| l.enabled)
         .map_or(false, |e| !e);
-    // Trae 透传语义收窄：Qoder 目录命中的模型不再默认透传 Trae（透传会让
-    // Trae 上游报「模型不存在」；显式在 Trae 列表中的仍按双源处理）
+    // custom 上游组（v3 第四源）：先于 Trae 透传判定收集（透传收窄需感知组是否非空；
+    // P1 find_enabled_all，与 buddy/qoder 判定并列全量收集后按序筛选同构；命中信息由
+    // 执行路径重新按 data_dir 读取一致性由 config_cache 5s TTL 保证，此处仅做源存在性
+    // 与健康判定）
+    let custom_group = super::custom_models::find_enabled_all(&state.data_dir, model);
+    // Trae 透传语义收窄：Qoder/CodeArts 目录命中的模型不再默认透传 Trae（透传会让
+    // Trae 上游报「模型不存在」；显式在 Trae 列表中的仍按双源处理）。
+    // 纯 custom 模型同理：custom 组非空 = 该模型已有 custom 上游，不再默认透传
+    // Trae——透传按候选序优先截胡会让纯 custom 场景主链路误发 Trae 上游
     let trae_hit = !trae_model_disabled
-        && ((buddy_hit.is_none() && qoder_hit.is_none() && codearts_hit.is_none())
+        && ((buddy_hit.is_none()
+            && qoder_hit.is_none()
+            && codearts_hit.is_none()
+            && custom_group.is_empty())
             || trae_list.iter().any(|m| canonical_id(&m.id) == canonical));
     let sources = ModelSources {
         buddy: buddy_hit,
@@ -916,10 +930,8 @@ pub fn resolve_target(
         trae_final,
         qoder: qoder_hit,
         codearts: codearts_hit,
-        // v3 第四源：custom 上游组（P1 find_enabled_all，与 buddy/qoder 判定并列
-        // 全量收集后按序筛选同构；命中信息由执行路径重新按 data_dir 读取一致性
-        // 由 config_cache 5s TTL 保证，此处仅做源存在性与健康判定）
-        custom: super::custom_models::find_enabled_all(&state.data_dir, model),
+        // v3 第四源：custom 上游组
+        custom: custom_group,
     };
 
     let wb_enabled = state.wb_enabled.load(std::sync::atomic::Ordering::Relaxed);
@@ -993,6 +1005,9 @@ pub fn resolve_target(
     // 未绑定（""/非法值/无 Key）跟随全局调度，行为与改造前一致
     let key_rk = key_id.and_then(|id| super::api_keys::constraints_for(&state.data_dir, id));
     let bind = key_rk.as_ref().and_then(|rk| rk.bind_pool());
+    // bind_pool_strict（只调度所选池）：候选序仅绑定池（见下方 ④），跨池回退链
+    // 同步禁止——strict 是用户显式配置的硬限制，fallback 开关不得越过它
+    let bind_strict = key_rk.as_ref().is_some_and(|rk| rk.bind_pool_strict && rk.bind_pool().is_some());
     // 绑定 Key 的白名单健康预检（仅绑定池生效）：绑定池内若仅剩白名单外账号，
     // 选池阶段即判不健康走全局 fallback，而非取号阶段才失败。
     // issue #30 混合白名单：未绑定但带池前缀的 Key 同样预检感知（按前缀作用域
@@ -1012,17 +1027,29 @@ pub fn resolve_target(
 
     // ④ 候选序（v4 nodes 链，前移到粘性之前——粘性池必须属于当前有效链）：
     // - 前缀锁定：单池候选（不追加其他池，无跨池回退）
-    // - Key 绑定：绑定序 + POOL_FIXED_ORDER 尾补（issue #25 绑定语义保持不变）
+    // - Key 绑定：绑定序 + POOL_FIXED_ORDER 尾补（issue #25 绑定语义保持不变）；
+    //   bind_pool_strict（只调度所选池）时跳过尾补——候选序仅含绑定池，绑定池
+    //   不可用即走 NoHealthy 显式报错（归因指向绑定池），不跨池回退
     // - 其余：节点链展开——显式节点按链序保位；auto 原位对链上未出现的其余池
     //   按 smart 序兜底；显式空链 ≡ [auto]，缺省走存量映射。除 auto 展开外不再按
     //   POOL_FIXED_ORDER 无条件补尾（issue #239：per_model/显式链严格按链）
+    // 优先级拍板（审查 G，仅注释不改行为）：请求级显式点名池（模型名池前缀
+    // trae/xxx 等解析出的 forced_pool）允许越过 Key 的 bind_pool_strict 绑定——
+    // strict 约束的是「Key 绑定池」对全局调度/回退链的收紧，而 forced_pool 是
+    // 调用方本请求的显式点名，语义上优先于 Key 级静态配置
     let order: Vec<TargetPool> = if let Some(p) = forced_pool {
         vec![p]
     } else if let Some(b) = bind {
         let mut o = bind_pool_order(b);
-        for p in POOL_FIXED_ORDER {
-            if !o.contains(&p) {
-                o.push(p);
+        if bind_strict {
+            // 只调度所选池：绑定序首位的同构兜底位（如 trae→buddy）也属跨池回退，
+            // 截断到绑定池本体——候选序仅含绑定池，绑定池不可用即显式报错
+            o.truncate(1);
+        } else {
+            for p in POOL_FIXED_ORDER {
+                if !o.contains(&p) {
+                    o.push(p);
+                }
             }
         }
         o
@@ -1167,6 +1194,7 @@ pub fn resolve_target(
                     // per_model 配置重复池场景，防链尾回头重试刚失败的胜出池）
                     if policy.fallback
                         && forced_pool.is_none()
+                        && !bind_strict
                         && !matches!(win, Some((TargetPool::Custom, ..)))
                         && !matches!(win, Some((p, ..)) if p == pool)
                         && !chain.iter().any(|c| c.pool == pool)
@@ -1248,13 +1276,20 @@ pub fn resolve_target(
                                 .unwrap_or(0);
                             DispatchError::ModelCooling(secs, TargetPool::BuddyAi)
                         }
-                        // Qoder 模型级冷却同构映射（审查修复）：单源排队冷却显式 429
+                        // Qoder 模型级冷却同构映射（审查修复）：单源排队冷却显式 429。
+                        // issue #289：冷却最近归因随错误透传——响应文案据此区分
+                        // 「上游排队/限流」「上游 5xx」「首字超时」，用户不再裸猜
                         (TargetPool::Qoder, FallbackReason::ModelCooldown) => {
-                            let secs = super::qoder_route::model_cooling_remaining_secs(
-                                &sources.qoder.clone().unwrap_or_default(),
+                            let model = sources.qoder.clone().unwrap_or_default();
+                            let secs = super::qoder_route::model_cooling_remaining_secs(&model)
+                                .unwrap_or(0) as i64;
+                            let attribution =
+                                super::qoder_route::model_cooling_attribution(&model);
+                            DispatchError::ModelCoolingWithCause(
+                                secs,
+                                TargetPool::Qoder,
+                                attribution.map(|a| (a.kind.to_string(), a.detail, a.at)),
                             )
-                            .unwrap_or(0) as i64;
-                            DispatchError::ModelCooling(secs, TargetPool::Qoder)
                         }
                         // CodeArts 模型级冷却同构映射：独立静态表（与 WB 池隔离）
                         (TargetPool::CodeArts, FallbackReason::ModelCooldown) => {
@@ -1323,8 +1358,14 @@ pub fn resolve_target(
     log_dispatch_exhausted(state, model, key_id, preferred, &pool_reasons);
     Err(DispatchError::NoHealthy(
         // issue #90 修复③a：前缀锁定池不可用时错误指向该池（而非兜底 Trae，
-        // 否则「qoder/xxx 但 qoder 池耗尽」报成 Trae 无健康账号，误导排障）
-        forced_pool.or(preferred).unwrap_or(TargetPool::Trae),
+        // 否则「qoder/xxx 但 qoder 池耗尽」报成 Trae 无健康账号，误导排障）；
+        // strict 绑定同口径：候选序仅绑定池，绑定池无源/不健康时 preferred 可为
+        // None，归因必须指向绑定池（兜底 Trae 会把「buddy strict 池耗尽」报成
+        // Trae 无健康账号，误导排障）
+        forced_pool
+            .or(preferred)
+            .or(if bind_strict { bind.and_then(TargetPool::parse) } else { None })
+            .unwrap_or(TargetPool::Trae),
         Some(pool_reasons.join(",")),
     ))
 }
@@ -1827,6 +1868,7 @@ mod tests {
             buddy_ai_probe_ts_ms: std::sync::atomic::AtomicI64::new(-1),
             buddy_ai_probe_ok: std::sync::atomic::AtomicI64::new(-1),
             trae_jwt_refresh: None,
+            wb_mark_needs_relogin: None,
             trae_enabled: AtomicBool::new(true),
             // 遗留调度矩阵测试编码 Buddy/Trae 契约（§9.1）：按「Qoder 未启用」
             // 的部署形态构造；Qoder 参与调度的行为由 qoder 启用态的专属测试覆盖
@@ -1902,6 +1944,23 @@ mod tests {
 
         /// 同上，可指定调度模式与专一账号（trae_pool_constraints 等用例用）
         fn seed_key_cfg(&self, id: &str, bind_pool: &str, allowed: &[&str], mode: &str, dedicated: &str) {
+            self.seed_key_full(id, bind_pool, allowed, mode, dedicated, false)
+        }
+
+        /// bind_pool_strict（只调度所选池）Key 种子
+        fn seed_key_strict(&self, id: &str, bind_pool: &str) {
+            self.seed_key_full(id, bind_pool, &[], "", "", true)
+        }
+
+        fn seed_key_full(
+            &self,
+            id: &str,
+            bind_pool: &str,
+            allowed: &[&str],
+            mode: &str,
+            dedicated: &str,
+            strict: bool,
+        ) {
             let mut file = crate::store::docs::api_keys_load(&crate::store::db(&self.dir));
             file.keys.retain(|k| k.id != id);
             file.keys.push(super::super::api_keys::ApiKeyEntry {
@@ -1917,6 +1976,7 @@ mod tests {
                 schedule_mode: mode.into(),
                 dedicated_account: dedicated.into(),
                 bind_pool: bind_pool.into(),
+                bind_pool_strict: strict,
                 daily_stats: vec![],
                 allowed_groups: vec![],
                 allowed_tags: vec![],
@@ -2118,6 +2178,31 @@ mod tests {
         .unwrap();
         let r = f.resolve_no_session("my-relay-model").unwrap();
         assert_eq!(r.pool, TargetPool::Custom);
+        assert_eq!(r.model, "my-relay-model");
+    }
+
+    /// 纯 custom 模型（无同名 trae/buddy/qoder/codearts 源）不被 Trae 透传分支
+    /// 截胡：custom 组非空时透传语义收窄（该模型不再默认认 Trae 源），Priority
+    /// 策略下链内 custom 位健康即落 Custom——透传不截胡优先级
+    #[test]
+    fn t91_custom_only_model_priority_not_hijacked_by_trae() {
+        let mut p = policy_default();
+        p.strategy = DispatchStrategy::Priority;
+        p.priority = vec!["trae".into(), "custom".into()];
+        let f = fixture(&["glm-5.3"], Some(&["hy4"]), Some(&p));
+        f.seed_healthy(true); // Trae 池健康：透传源若不收窄则按链序优先截胡
+        super::super::custom_models::upsert(
+            &f.dir,
+            serde_json::from_value(json!({
+                "name": "my-relay-model",
+                "base_url": "https://relay.example.invalid",
+                "enabled": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let r = f.resolve_no_session("my-relay-model").unwrap();
+        assert_eq!(r.pool, TargetPool::Custom, "纯 custom 模型不得被 Trae 透传截胡");
         assert_eq!(r.model, "my-relay-model");
     }
 
@@ -3708,6 +3793,66 @@ mod tests {
         assert_eq!(f.resolve_key("glm-5.3", "k1").unwrap().pool, TargetPool::Buddy);
     }
 
+    /// bind_pool_strict（只调度所选池）：绑定池不健康 → 不回退，显式 NoHealthy
+    /// 归因绑定池——即使全局 fallback 开（strict 是用户显式配置的硬限制，越过
+    /// fallback 开关）
+    #[test]
+    fn t36a_bind_strict_no_fallback_on_unhealthy() {
+        let f = fixture(&["glm-5.3"], Some(&["glm-5.3"]), Some(&policy_default()));
+        f.seed_healthy(false); // 仅 Buddy 健康，Trae 池耗尽
+        f.seed_key_strict("k1", "trae");
+        assert!(matches!(
+            f.resolve_key("glm-5.3", "k1").unwrap_err(),
+            DispatchError::NoHealthy(TargetPool::Trae, _)
+        ));
+    }
+
+    /// strict Key 绑定池健康时正常走绑定池（strict 只收紧回退，不改正向选池）
+    #[test]
+    fn t36b_bind_strict_uses_bound_pool_when_healthy() {
+        let f = fixture(&["glm-5.3"], Some(&["glm-5.3"]), Some(&policy_default()));
+        f.seed_healthy(true);
+        f.seed_key_strict("k1", "trae");
+        assert_eq!(f.resolve_key("glm-5.3", "k1").unwrap().pool, TargetPool::Trae);
+    }
+
+    /// strict 与 D2 偏好非过滤的交互：绑定 trae + 模型仅 Buddy 源 → strict 下
+    /// 不再路由唯一可用池（候选序仅 Trae，Trae 无该模型源 = 显式报错）；
+    /// 同配置非 strict 维持 D2 旧行为（走 Buddy）——语义分界回归
+    #[test]
+    fn t36c_bind_strict_overrides_preference_not_filter() {
+        // 非 strict：D2 旧行为，绑定池无模型源仍走唯一可用池
+        let f = fixture(&["glm-5.3"], Some(&["hy4"]), Some(&policy_default()));
+        f.seed_healthy(false);
+        f.seed_key("k1", "trae", &[]);
+        assert_eq!(f.resolve_key("hy4", "k1").unwrap().pool, TargetPool::Buddy);
+
+        // strict：候选序仅 Trae，无源即报错
+        let f2 = fixture(&["glm-5.3"], Some(&["hy4"]), Some(&policy_default()));
+        f2.seed_healthy(false);
+        f2.seed_key_strict("k1", "trae");
+        assert!(matches!(
+            f2.resolve_key("hy4", "k1").unwrap_err(),
+            DispatchError::NoHealthy(TargetPool::Trae, _)
+        ));
+    }
+
+    /// strict Key 绑定池无该模型源时 503 归因指向绑定池：bind=buddy strict +
+    /// 透传模型（不属于任何目录 → 仅 Trae 单源，Buddy 无源 → preferred=None）→
+    /// NoHealthy(Buddy) 而非兜底 Trae（误导排障——「buddy strict 池无源」报成
+    /// 「Trae 无健康账号」）
+    #[test]
+    fn t36d_bind_strict_no_source_attributes_bound_pool() {
+        // "zzz-pass" 不在任何目录：Trae 透传单源，Buddy 无源
+        let f = fixture(&["glm-5.3"], Some(&["hy4"]), Some(&policy_default()));
+        f.seed_healthy(false);
+        f.seed_key_strict("k1", "buddy");
+        assert!(matches!(
+            f.resolve_key("zzz-pass", "k1").unwrap_err(),
+            DispatchError::NoHealthy(TargetPool::Buddy, _)
+        ));
+    }
+
     /// routes::trae_pool_constraints 四种作用域（复用本模块 Fixture 构造状态）：
     /// 未绑定/绑定 buddy → (None, None)；绑定 trae → 提取白名单 + 专一；未知 Key → 匿名
     #[test]
@@ -4018,6 +4163,121 @@ mod tests {
             !text.contains("no healthy account"),
             "不得误报「无健康账号」: {text}"
         );
+    }
+
+    /// issue #289：ModelCooling 429 必须附带标准 `Retry-After` 头（秒）——
+    /// 秒数此前只在 message 里，标准 HTTP 客户端/Agent CLI 不解析响应体，
+    /// 1 秒级重试风暴打爆预检（#289 日志实证：0ms 429 每秒多条）。
+    /// Anthropic 协议同样带头；负值 rem 钳到 0。
+    #[tokio::test]
+    async fn t289_model_cooling_carries_retry_after_header() {
+        let f = fixture(&[], None, None);
+        for (rem, proto, label) in [
+            (50_i64, super::super::routes::Protocol::OpenAi, "openai"),
+            (
+                -3_i64,
+                super::super::routes::Protocol::Anthropic,
+                "anthropic",
+            ),
+        ] {
+            let resp = super::super::routes::dispatch_error_response(
+                &f.state,
+                DispatchError::ModelCooling(rem, TargetPool::Qoder),
+                proto,
+                "DeepSeek-Flash",
+                true,
+                "k1",
+                12,
+            );
+            assert_eq!(resp.status().as_u16(), 429, "{label}");
+            let v = resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .expect("Retry-After 头必须存在")
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                v,
+                rem.max(0).to_string(),
+                "{label}: Retry-After 应为钳位后的剩余秒数"
+            );
+            // 消费 body（响应已构造完成，头断言在上）
+            let _ = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        }
+    }
+
+    /// issue #289 审查补漏：PoolCooling（CodeArts 池级冷却）同为 "retry after Ns"
+    /// 形态的 429，也必须附带标准 `Retry-After` 头（秒），与 ModelCooling 同治。
+    #[tokio::test]
+    async fn t289c_pool_cooling_carries_retry_after_header() {
+        let f = fixture(&[], None, None);
+        let resp = super::super::routes::dispatch_error_response(
+            &f.state,
+            DispatchError::PoolCooling(TargetPool::CodeArts, 37),
+            super::super::routes::Protocol::OpenAi,
+            "DeepSeek-Flash",
+            false,
+            "k1",
+            8,
+        );
+        assert_eq!(resp.status().as_u16(), 429);
+        let v = resp
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .expect("PoolCooling 也必须带 Retry-After 头")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(v, "37", "Retry-After 应为池冷却剩余秒数");
+        let _ = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    }
+
+    /// issue #289：ModelCoolingWithCause 429 文案三要素齐全——归因（成因+时刻）、
+    /// 自动恢复语义、以及 issue #158 P0-1 的「无跨池回退 + per_model 配置指引」
+    ///（审查发现：初版实现丢失该指引，单源用户不知道怎么配置自动切池）；归因
+    /// 缺失（None）时退化为基础说明，指引仍在。
+    #[tokio::test]
+    async fn t289b_model_cooling_with_cause_message_has_fallback_guidance() {
+        let f = fixture(&[], None, None);
+        for cause in [
+            Some(("queued".to_string(), "上游排队/限流（code=10605）".to_string(), "12:00:00".to_string())),
+            None,
+        ] {
+            let resp = super::super::routes::dispatch_error_response(
+                &f.state,
+                DispatchError::ModelCoolingWithCause(50, TargetPool::Qoder, cause.clone()),
+                super::super::routes::Protocol::OpenAi,
+                "DeepSeek-Flash",
+                true,
+                "k1",
+                12,
+            );
+            assert_eq!(resp.status().as_u16(), 429);
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(text.contains("retry after 50s"), "{text}");
+            assert!(
+                text.contains("per_model"),
+                "必须保留 per_model 备用池配置指引: {text}"
+            );
+            assert!(
+                text.contains("无跨池回退"),
+                "必须保留无跨池回退语义: {text}"
+            );
+            match &cause {
+                Some((kind, detail, at)) => {
+                    let _ = kind; // kind 中文映射已由生产代码覆盖，此处验关键字段
+                    assert!(text.contains("最近探测"), "{text}");
+                    assert!(text.contains(at), "{text}");
+                    assert!(text.contains(detail), "{text}");
+                    assert!(text.contains("换账号无效"), "{text}");
+                }
+                None => {
+                    assert!(text.contains("上游模型级故障冷却中"), "{text}");
+                }
+            }
+        }
     }
 
     // ---------- issue #26 全局模型白名单 ----------

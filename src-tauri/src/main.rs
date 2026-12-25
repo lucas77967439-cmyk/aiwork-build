@@ -367,6 +367,8 @@ fn main() {
         .manage(commands::checkin::CheckinGuard(tokio::sync::Mutex::new(())))
         .invoke_handler(tauri::generate_handler![
             commands::env::app_locate,
+            commands::env::trae_agent_base_key_status,
+            commands::env::trae_agent_base_key_probe,
             commands::env::open_doubao_app,
             commands::env::open_trae_website,
             commands::env::env_check_trae_cn,
@@ -453,8 +455,11 @@ fn main() {
             commands::api_server::pool_reserve_reset,
             commands::api_server::pool_status,
             commands::api_server::wb_pool_status,
+            commands::api_server::wb_pool_diagnose,
+            commands::api_server::wb_pool_reenable,
             commands::api_server::qoder_pool_status,
             commands::api_server::codearts_pool_status,
+            commands::api_server::api_server_model_cooldowns,
             commands::api_server::buddy_ai_pool_status,
             commands::api_server::qoder_catalog_sync,
             commands::api_server::codearts_catalog_sync,
@@ -746,6 +751,27 @@ fn main() {
             // 凭证收敛（审查 P0-1）：WB/Qoder token store 与豆包账号池的明文凭证
             // → Stronghold vault，SQLite 行占位化（幂等，失败不阻断启动）
             vault::migrate_ns_on_startup(&state);
+
+            // issue #277 双模式：启动时从本地 Trae 客户端提取 Agent 通道 BASE_KEY，
+            // 探针验证通过后写入自动提取槽（settings.trae_agent_base_key_auto）持久化；
+            // 解析优先级 手动 > 环境变量 > 自动槽 > 进程缓存，UI「手动录入」徽标只看手动字段。
+            // 后台线程执行（含网络探针，最坏十余秒不拖慢窗口）；失败不阻断启动。
+            // 审查修复（L3，2026-12-24）：复用 setup 闭包已有的 state（AppState:
+            // Clone）——原实现后台线程另构独立 AppState，正确性依赖「new() 无
+            // 启动副作用」这一注释约定，后续 new() 增加迁移/初始化逻辑会双跑且
+            // 难以察觉
+            {
+                let st = state.inner().clone();
+                let data_dir = state.data_dir.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Err(e) = commands::env::trae_agent_startup_key_extract(&st) {
+                        fs_utils::app_log(
+                            &data_dir,
+                            &format!("BASE_KEY 启动提取失败: {e}"),
+                        );
+                    }
+                });
+            }
 
             fs_utils::app_log(
                 &state.data_dir,
@@ -1142,14 +1168,16 @@ fn main() {
             // 兜底强制退出（Python 版为独立进程 kill 瞬退、无此问题；Rust 进程内化后，
             // 析构阶段的 WebView2 销毁/异步运行时 drop 可能卡死——实测退出停留在
             // 「正在停止进程内代理」后进程挂死，用户重复点关闭 9 次）。上方清理均为
-            // 同步快操作且已完成，2 秒后无条件 process::exit 保证必然退出。
+            // 同步快操作且已完成，清理完立即无条件 process::exit 保证必然退出。
+            // issue #288：立即退出同时消灭 tao 0.35 teardown 期 panic 面旧窗口——
+            // 原先延迟 2 秒退出的间隔里 tao 事件循环继续泵消息，命中
+            // runner.rs:371 cannot move state from Destroyed（panic 跨 FFI unwind
+            // → abort → 0xc0000409）；tao 已升 0.37.3 修复该 panic，本兜底改为
+            // 立即退出后该残余面（含未来版本回归）彻底不存在
             if let Some(state) = app_handle.try_state::<AppState>() {
-                fs_utils::app_log(&state.data_dir, "应用退出：清理完成，2 秒内强制退出（兜底防析构卡死）");
+                fs_utils::app_log(&state.data_dir, "应用退出：清理完成，立即强制退出（兜底防析构卡死/tao teardown panic）");
             }
-            std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                std::process::exit(0);
-            });
+            std::process::exit(0);
         }
     });
 }

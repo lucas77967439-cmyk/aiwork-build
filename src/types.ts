@@ -280,6 +280,29 @@ export interface AppLocate {
   source: string;
 }
 
+/** issue #277：Trae cloud_agent BASE_KEY 解析状态（环境配置页输入框） */
+export interface TraeAgentKeyStatus {
+  manual_set: boolean;
+  env_set: boolean;
+  /** 自动提取结果（完整 key，供回填输入框；null = 未找到） */
+  auto_key: string | null;
+  auto_candidates: number;
+  exe_found: boolean;
+  /** manual | env | auto | builtin | plaintext（无任何 key 来源，走明文通道） */
+  resolved_source: 'manual' | 'env' | 'auto' | 'builtin' | 'plaintext';
+  resolved_key_masked: string;
+  /** false = 无有效 key（明文模式） */
+  resolved_valid: boolean;
+  /** 手动录入值格式非法（64 位 hex 校验不过） */
+  manual_invalid: boolean;
+  /** 探针结果：null = 未执行；true = 8000001 零积分验证通过。
+   *  not_applicable 恒写布尔（后端保证）：true = 明文模式（未配置 key），探针不适用——
+   *  前端判定明文跳过以此为准，不再耦合「无需探针」文案 */
+  probe_result: { ok: boolean; message?: string; not_applicable: boolean } | null;
+  /** 全部解析路径失败时的指引文案 */
+  guidance: string | null;
+}
+
 
 export interface DiscoveredAccount {
   user_id: string;
@@ -399,6 +422,10 @@ export interface Settings {
   retry: number;
   notify: string;
   trae_cn_path: string | null;
+  /** Trae cloud_agent 通道 BASE_KEY 手动录入（issue #277；优先级 手动 > 环境变量 > 自动提取） */
+  trae_agent_base_key: string | null;
+  /** issue #277：启动自动提取并经探针验证通过后持久化的 BASE_KEY 槽（后端写入；优先级低于手动录入/环境变量） */
+  trae_agent_base_key_auto: string | null;
   doubao_path: string | null;
   /** 豆包会话续期保活端点（null = 用 doubao.com 首页滑动续期） */
   doubao_renew_url: string | null;
@@ -914,6 +941,31 @@ export interface PoolStatus {
   refresh_invalid?: boolean;
 }
 
+/** WB 池逐账号诊断（issue #278 P0-2）：wb_pool_diagnose 命令返回项 */
+export interface WbPoolAccountDiag {
+  uid: string;
+  name: string;
+  disabled: boolean;
+  /** 禁用来源：true = DB 同步侧禁用（needs_relogin/refresh_token 失效，需重新登录）；
+   * false 且 disabled = 仅运行期禁用（网关 note_error，可「重新启用」探测恢复） */
+  sync_disabled: boolean;
+  /** 禁用归因：disabled(SessionDead) / disabled(Forbidden) / disabled(refresh_token_invalid) 等 */
+  reason: string;
+}
+
+/** 模型级冷却快照（issue #289）：api_server_model_cooldowns 命令返回项。
+ * 冷却为进程级内存态（重启清零），窗口到期后该条目自动从快照消失。 */
+export interface ModelCooldownSnapshot {
+  model: string;
+  remaining_secs: number;
+  /** 成因：queued 上游排队/限流（模型级现象换号无效）/ server 上游 5xx / timeout 首字超时 / unknown 早期条目 */
+  kind: string;
+  /** 最近探测摘要（上游 code/msg 截断或固定说明） */
+  detail: string;
+  /** 记入时刻（UTC+8，与 app 日志同区；unknown 条目可能为空） */
+  at: string;
+}
+
 export interface ApiPoolFile {
   /** Trae 池参与调度开关（默认开）：关闭后 Trae 目录模型不路由 Trae 池 */
   trae_enabled?: boolean;
@@ -1127,6 +1179,8 @@ export interface ApiKeyEntry {
   dedicated_account: string;
   /** 资源池绑定（issue #25）："" = 跟随全局调度 | "trae" | "buddy" | "qoder" */
   bind_pool: string;
+  /** 只调度所选池（默认 false = 优先走所选池，异常可回退）；仅 bind_pool 非空时有意义（后端恒写） */
+  bind_pool_strict: boolean;
   /** 共享分组 id 白名单（shg_ 前缀）；空 = 不通过该维度限制。运行时实时展开并入
    * 白名单，与 allowed_tags 同时勾选时取交集（D5） */
   allowed_groups?: string[];
@@ -2277,8 +2331,14 @@ export interface CodeartsCreditAccount {
   bonus_remain?: number | null;
   /** 即将到期额度（官方「xx 积分即将到期」口径） */
   expiring?: number | null;
-  /** 账号级套餐到期 Unix 秒（积分统计 end_date） */
+  /** 账号级套餐到期 Unix 秒（积分统计 end_date，裸日期按 UTC+8 当日末解析；官方统计周期末） */
   credits_expire_at?: number | null;
+  /** 到期字段含本地估算成分的标记（活动福利锚定签到领取；口径见后端 estimate_expires） */
+  expire_estimated?: boolean;
+  /** 订购套餐到期 Unix 秒（锚定官方统计周期末；缺失/已过期回退 now+30d） */
+  basic_expire_est?: number | null;
+  /** 活动福利估算到期 Unix 秒（锚定最近签到领取 +24h；无新鲜观测回退 basic 口径） */
+  bonus_expire_est?: number | null;
   message?: string;
 }
 
@@ -2293,7 +2353,18 @@ export interface CodeartsCreditsSnapshot {
   /** 当日消耗合计（首日/账号数变动日 null → 差分不可比，不计入趋势） */
   consumed?: number | null;
   /** 逐账号明细（uid → 剩余/套餐拆分；供按账号筛选推导） */
-  accounts?: { user_id: string; total?: number | null; basic_remain?: number | null; bonus_remain?: number | null; expiring?: number | null }[];
+  accounts?: {
+    user_id: string;
+    total?: number | null;
+    basic_remain?: number | null;
+    bonus_remain?: number | null;
+    expiring?: number | null;
+    /** 到期均为本地估算标记（与账号行同名口径） */
+    expire_estimated?: boolean | null;
+    /** 估算到期（Unix 秒；口径见后端 estimate_expires） */
+    bonus_expire_est?: number | null;
+    basic_expire_est?: number | null;
+  }[];
 }
 
 /** CodeArts 积分历史（credits_history_list；{snapshots} 包装形状与 Buddy/Qoder 同契约） */

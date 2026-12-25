@@ -22,9 +22,9 @@ use super::wb_catalog;
 use super::wb_model_route;
 use super::wb_route;
 use super::wb_sticky::SessionKey;
-use super::{classify_error, classify_solo_error, streaming_agent, ApiSharedState, ErrKind,
+use super::{classify_solo_error, classify_trae_error, streaming_agent, ApiSharedState, ErrKind,
             InflightGuard,
-            AGENT_HOST, APP_ID, EP_LLM_CHAT, IDE_VERSION, IDE_VERSION_CODE, REFERER_BASE};
+            AGENT_HOST, APP_ID, REFERER_BASE};
 
 // 审查修复（L3）：备案注释——Trae 池轮换上限有意收窄为 3，与 WB/Qoder 池的
 // 全池轮换（while 循环不限次）口径不同系有意为之，非遗漏：Trae 上游建连成本高
@@ -271,7 +271,7 @@ pub(crate) fn apply_effort_hint(body_vec: Vec<u8>, hint: Option<String>) -> Vec<
 /// 2026-09 客户端抓包仅实证档位值（light/high/extra_high，efforts::TRAE_EFFORTS_REF），
 /// 字段名以 T0.2 抓包为准，确认后仅需修改本常量。注入依赖上游「未知字段忽略」
 /// 惯例，且仅实证表内模型才产生 wire 值（表外不下发，不按名称猜测）
-const TRAE_EFFORT_FIELD: &str = "reasoning_effort_level";
+pub const TRAE_EFFORT_FIELD: &str = "reasoning_effort_level";
 
 /// Trae 池 effort 解析（issue #31 T3.2/T3.3）：显式请求 > 路由级提示（后缀剥离
 /// 所得）> 默认深度思考，三源合成为统一档位后转 Trae wire（efforts::trae_request_wire：
@@ -383,13 +383,27 @@ fn inject_trae_outbound(
 /// 模型级冷却快速失败（T2.7/F-34：优先级高于 Key 级）。
 /// 审查 #21：剩余秒数按调用方档位视图取——此前固定走 CN wb 档便捷包装，
 /// buddy-ai 模型冷却时（独立冷却表有值）客户端拿到 "retry after 0s"
+/// issue #289：429 附带标准 `Retry-After` 头——秒数此前只在 message 里，
+/// 标准 HTTP 客户端/Agent CLI 不解析响应体，1 秒级重试风暴打爆预检
+///（#289 日志实证：0ms 429 每秒多条）；带头后标准客户端按剩余秒数退避。
 fn model_cooling_response(view: &wb_route::WbView, model: &str, proto: Protocol) -> Response {
     let rem = wb_route::model_cooling_remaining(view, model).unwrap_or(0);
     let msg = format!("model {} cooling down, retry after {}s", model, rem);
-    match proto {
+    let resp = match proto {
         Protocol::Anthropic => anthropic_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", &msg),
         _ => openai_error(StatusCode::TOO_MANY_REQUESTS, "model_cooldown", &msg),
+    };
+    attach_retry_after(resp, rem.max(0) as u64)
+}
+
+/// issue #289：为 429 类响应附加 `Retry-After` 头（秒）。头部构造失败忽略
+///（HeaderValue 解析仅在非法值失败，秒级数值恒合法）。
+fn attach_retry_after(mut resp: Response, secs: u64) -> Response {
+    if let Ok(v) = axum::http::HeaderValue::from_str(&secs.to_string()) {
+        resp.headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, v);
     }
+    resp
 }
 
 /// 调度错误矩阵 → 按客户端协议格式化响应（§4.3/§4.5；统一调度分流点专用）。
@@ -405,34 +419,44 @@ pub(crate) fn dispatch_error_response(
     key_str: &str,
     duration_ms: u64,
 ) -> Response {
+    // issue #289：ModelCooling 429 附带标准 `Retry-After` 头（秒）——秒数此前
+    // 只在 message 里，标准客户端不解析响应体导致 1 秒级重试风暴（#289 实证）；
+    // rem 在下方 match 消耗 err 前提取。PoolCooling（CodeArts 池级冷却）同为
+    // "retry after Ns" 形态的 429，同类同治（审查修复）
+    let model_cooling_rem = match &err {
+        DispatchError::ModelCooling(rem, _) => Some((*rem).max(0) as u64),
+        DispatchError::ModelCoolingWithCause(rem, _, _) => Some((*rem).max(0) as u64),
+        DispatchError::PoolCooling(_, secs) => Some((*secs).max(0) as u64),
+        _ => None,
+    };
     // 单次 match：错误 → (状态码, 池标识, 消息, OpenAI 侧错误码, Anthropic 侧错误码)
     let (status, pool_str, msg, oa_code, anthro_code): (StatusCode, &str, String, &'static str, &'static str) =
         match err {
             DispatchError::WbDisabled => (
                 StatusCode::BAD_REQUEST,
                 "buddy",
-                "该模型属 WorkBuddy 上游，但 WB 上游未启用（api_pool.json wb_enabled）".to_string(),
+                "该模型属 WorkBuddy 上游，但 WB 上游未启用（api_pool.json wb_enabled）：请在「Buddy · 资源调度」页「资源开关与调度参数」中勾选「启用 WB 上游」并保存".to_string(),
                 "wb_upstream_disabled",
                 "invalid_request_error",
             ),
             DispatchError::QoderDisabled => (
                 StatusCode::BAD_REQUEST,
                 "qoder",
-                "该模型属 Qoder 上游，但 Qoder 上游未启用（api_pool.json qoder_enabled）".to_string(),
+                "该模型属 Qoder 上游，但 Qoder 上游未启用（api_pool.json qoder_enabled）：请在「Qoder · 资源调度」页「资源开关与调度参数」中勾选「启用 Qoder 上游」并保存".to_string(),
                 "qoder_upstream_disabled",
                 "invalid_request_error",
             ),
             DispatchError::CodeArtsDisabled => (
                 StatusCode::BAD_REQUEST,
                 "codearts",
-                "该模型属 CodeArts 上游，但 CodeArts 上游未启用（api_pool.json codearts_enabled）".to_string(),
+                "该模型属 CodeArts 上游，但 CodeArts 上游未启用（api_pool.json codearts_enabled）：请在「CodeArts · 资源调度」页「资源开关与调度参数」中勾选「启用 CodeArts 上游」并保存".to_string(),
                 "codearts_upstream_disabled",
                 "invalid_request_error",
             ),
             DispatchError::TraeDisabled => (
                 StatusCode::BAD_REQUEST,
                 "trae",
-                "该模型属 Trae 上游，但 Trae 资源池已停用（api_pool.json trae_enabled）".to_string(),
+                "该模型属 Trae 上游，但 Trae 资源池已停用（api_pool.json trae_enabled）：请在「Trae · 资源调度」页「资源开关与调度参数」中重新启用 Trae 上游并保存".to_string(),
                 "trae_pool_disabled",
                 "invalid_request_error",
             ),
@@ -451,6 +475,33 @@ pub(crate) fn dispatch_error_response(
                 "model_cooldown",
                 "rate_limit_error",
             ),
+            // issue #289：带归因变体（Qoder 池）——文案追加最近一次探测的成因/
+            // 摘要/时刻，区分「上游排队/限流」「上游 5xx」「首字超时」与工具故障；
+            // issue #158 P0-1 的「无跨池回退 + per_model 配置指引」必须保留（审查
+            // 发现：初版实现只在归因里打转，丢了自助指引，单源用户不知道怎么切池）
+            DispatchError::ModelCoolingWithCause(rem, pool, cause) => {
+                let cause_note = cause
+                    .as_ref()
+                    .map(|(kind, detail, at)| {
+                        let kind_cn = match kind.as_str() {
+                            "queued" => "上游排队/限流（模型级现象，换账号无效）",
+                            "server" => "上游服务异常",
+                            "timeout" => "上游首字超时",
+                            _ => "上游异常",
+                        };
+                        format!("最近探测 {at}：{kind_cn}，{detail}；")
+                    })
+                    .unwrap_or_else(|| "上游模型级故障冷却中；".to_string());
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    pool.as_str(),
+                    format!(
+                        "model {model} cooling down, retry after {rem}s（{cause_note}冷却到期后自动放行探测，上游恢复即自动解除；当前无跨池回退可用：该模型仅此上游或无后续可用源，如需自动切池，可在 API 服务页「资源总览」的 per_model 模型绑定池中为该模型配置备用上游池）"
+                    ),
+                    "model_cooldown",
+                    "rate_limit_error",
+                )
+            }
             DispatchError::PoolCooling(pool, secs) => (
                 StatusCode::TOO_MANY_REQUESTS,
                 pool.as_str(),
@@ -485,9 +536,15 @@ pub(crate) fn dispatch_error_response(
         pool_str, "POST", proto.log_path(), model, stream, status.as_u16(), "-",
         duration_ms, &key_name, "", Some(&msg),
     );
-    match proto {
+    // issue #289：ModelCooling 429 附带标准 `Retry-After` 头（秒）；rem 已在
+    // 函数头提取（err 被 match 消耗前）
+    let resp = match proto {
         Protocol::Anthropic => anthropic_error(status, anthro_code, &msg),
         _ => openai_error(status, oa_code, &msg),
+    };
+    match model_cooling_rem {
+        Some(secs) => attach_retry_after(resp, secs),
+        None => resp,
     }
 }
 
@@ -665,15 +722,37 @@ pub(crate) fn no_healthy_detail_with_model(
     // 只见 "no healthy account"，无从分辨「登录失效（可重登自愈）」与「上游风控
     // 限制（重登无效，重试只会放大风控）」——按 diagnose 真实禁用类别显式分流。
     // 注意：此处依赖 pool::diagnose 的 disabled(Forbidden) reason 口径（两处同源，
-    // diagnose 由 note_error_until 写入 kind.as_str()）
-    let restricted_cnt = pool_ref
-        .diagnose()
-        .iter()
-        .filter(|d| d.reason == "disabled(Forbidden)")
-        .count();
+    // diagnose 由 note_error_until 写入 kind.as_str()）。
+    // 审查修复（issue #278）：一次 diagnose 快照同时统计 Forbidden 与
+    // SessionDead/refresh_token_invalid——两次独立调用会在两次加锁间状态漂移，
+    // 且 forbidden/session_dead 计数可能互相不一致（禁用条目迁移类别时漏计）
+    let (restricted_cnt, session_dead_cnt) = {
+        let diags = pool_ref.diagnose();
+        let mut forb = 0usize;
+        let mut dead = 0usize;
+        for d in &diags {
+            match d.reason.as_str() {
+                "disabled(Forbidden)" => forb += 1,
+                "disabled(SessionDead)" | "disabled(refresh_token_invalid)" => dead += 1,
+                _ => {}
+            }
+        }
+        (forb, dead)
+    };
     let restricted_note = if restricted_cnt > 0 {
         format!(
             " upstream_restricted={restricted_cnt} (account restricted by upstream risk control; re-login won't help — wait for the restriction to lift or appeal, avoid retry storms)"
+        )
+    } else {
+        String::new()
+    };
+    // issue #278 P1-4：登录失效（SessionDead）归因分流——此前只统计 Forbidden，
+    // 会话失效被禁用的账号对客户端完全隐形（单账号池 401→503 只见
+    // "no healthy account"），无从得知「重新登录即可自愈」；与 restricted_note
+    // 同风格拼接，口径依赖 diagnose 的 disabled(SessionDead) reason（两处同源）
+    let session_dead_note = if session_dead_cnt > 0 {
+        format!(
+            " session_dead={session_dead_cnt} (re-login required — session expired or token refresh failed; re-login in the app to recover)"
         )
     } else {
         String::new()
@@ -683,9 +762,9 @@ pub(crate) fn no_healthy_detail_with_model(
     // 直接给出修复入口
     let empty_pool_note: &str = if healthy_total == 0 && pool_ref.count() == 0 {
         match pool {
-            TargetPool::Trae => " hint=Trae 池内 0 账号：请在「资源池管理」的 Trae 池设置中勾选账号入池（若账号总数>池内账号数，也可能被标签筛选拦截）",
-            TargetPool::Buddy => " hint=Buddy 池内 0 账号：请在「资源池管理」的 WB 上游池设置中勾选账号入池",
-            TargetPool::BuddyAi => " hint=Buddy 国际池内 0 账号：请在「资源池管理」的国际版池设置中勾选账号入池",
+            TargetPool::Trae => " hint=Trae 池内 0 账号：请在「Trae · 资源调度」页的 Trae 池设置中勾选账号入池（若账号总数>池内账号数，也可能被标签筛选拦截）",
+            TargetPool::Buddy => " hint=Buddy 池内 0 账号：请在「Buddy · 资源调度」页的 WB 上游池设置中勾选账号入池",
+            TargetPool::BuddyAi => " hint=Buddy 国际池内 0 账号：请在「BuddyAI · 资源调度」页的国际版池设置中勾选账号入池",
             TargetPool::Qoder => " hint=Qoder 池内 0 账号：请检查 Qoder 池的分组/标签筛选与账号入池设置",
             TargetPool::CodeArts => " hint=CodeArts 池内 0 账号：请在「CodeArts 账号管理」录入 AK/SK 凭证并开启上游开关",
             // 防御性注释：Custom 池在本函数入口的 match 已 early-return（见上方
@@ -719,13 +798,13 @@ pub(crate) fn no_healthy_detail_with_model(
     let reserve_blocked = pool_ref.credit_blocked_stats_in(key_allowed.as_ref());
     let reserve_note = if reserve_blocked > 0 && healthy_total == 0 {
         format!(
-            " credit_reserve_blocked={reserve_blocked} (accounts healthy but at/below the credit-reserve threshold — lower 账号保持剩余积分 in 调度策略 or top up account credits)"
+            " credit_reserve_blocked={reserve_blocked} (accounts healthy but at/below the credit-reserve threshold — lower 保留积分 in 调度策略中心 or top up account credits)"
         )
     } else {
         String::new()
     };
     let base = format!(
-        "no healthy account available (pool={} healthy={healthy_total}){hard_note}{restricted_note}{reserve_note}{empty_pool_note}{skip_note}",
+        "no healthy account available (pool={} healthy={healthy_total}){hard_note}{restricted_note}{session_dead_note}{reserve_note}{empty_pool_note}{skip_note}",
         pool.as_str(),
     );
     // 单锁快照：一次取（展示名, 约束），替代 constraints_for + key_name_for 双加锁；
@@ -737,8 +816,18 @@ pub(crate) fn no_healthy_detail_with_model(
     // 拼进 503 响应体/日志，最小暴露面
     let name = if name.is_empty() { "unnamed" } else { name.as_str() };
     let bind = rk.bind_pool().unwrap_or("-");
+    // strict 语义展示（审查 G 拍板同步，仅注释不改行为）：bind_pool_strict 只
+    // 收紧 Key 绑定池的调度/回退；请求级显式点名池（模型名池前缀 forced_pool）
+    // 优先于 strict 绑定、允许越过——诊断文案中的 strict 仅指 Key 级硬限制
+    let strict = if rk.bind_pool_strict && rk.bind_pool().is_some() {
+        // 审查修复（L4，2026-12-24）：文案注明请求级池前缀点名可越过，防排障时
+        // 误信 no-fallback 而漏查 forced_pool 分支
+        " strict=no-fallback(池前缀点名可越过)"
+    } else {
+        ""
+    };
     match rk.pool_constraints(pool.as_str()) {
-        None => format!("{base} key={name} bind={bind} constraint=none"),
+        None => format!("{base} key={name} bind={bind}{strict} constraint=none"),
         Some(c) => {
             let (_, healthy_scope) = pool_ref.selectable_stats_in(c.allowed.as_ref(), false);
             let wl = match &c.allowed {
@@ -800,7 +889,7 @@ pub(crate) fn no_healthy_detail_with_model(
                 String::new()
             };
             format!(
-                "{base} key={name} bind={bind} whitelist={wl} dedicated={ded} healthy_in_scope={healthy_scope}{hint}"
+                "{base} key={name} bind={bind}{strict} whitelist={wl} dedicated={ded} healthy_in_scope={healthy_scope}{hint}"
             )
         }
     }
@@ -1360,6 +1449,19 @@ pub async fn chat_completions(
             )
         }
     };
+    // issue #299：messages 缺失/空数组是调用方结构性错误，本地 400 给可读原因，
+    // 不占上游往返与换号重试（上游对空 messages 也只回语义模糊的 4001）
+    if peek
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .is_none_or(|a| a.is_empty())
+    {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_request: messages must not be empty",
+        );
+    }
     let stream = peek.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let model = peek
         .get("model")
@@ -1561,7 +1663,7 @@ pub async fn responses_api(
         return openai_error(
             StatusCode::BAD_REQUEST,
             "wb_upstream_disabled",
-            "WB 上游未启用（api_pool.json wb_enabled）",
+            "该模型属 WorkBuddy 上游，但 WB 上游未启用（api_pool.json wb_enabled）：请在「Buddy · 资源调度」页「资源开关与调度参数」中勾选「启用 WB 上游」并保存",
         );
     }
     {
@@ -1741,11 +1843,17 @@ pub async fn messages(
             )
         }
     };
-    if peek.get("messages").and_then(|m| m.as_array()).is_none() {
+    // 审查修复（M，2026-12-24）：空数组同样本地 400（与 OpenAI 入口 issue #299
+    // 口径对齐）——空 messages 经 anthropic_to_openai 直投上游只回语义模糊 4001
+    if peek
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .is_none_or(|a| a.is_empty())
+    {
         return anthropic_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            "messages: field required",
+            "messages: field required and must not be empty",
         );
     }
     let stream = peek.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -2200,8 +2308,55 @@ pub(crate) fn trae_pool_constraints(
         .map_or((None, None), |c| (c.allowed, c.dedicated))
 }
 
+/// Trae 模型多模态能力查询（审查修复 C）：查 models_sync 目录 supports_image 字段。
+/// Some(true) = 目录显式声明支持图片；Some(false) = 目录显式声明不支持；
+/// None = 目录缺失该模型（或字段未同步无法判定）。调用方对 Some(false)/None
+/// 在「请求确带图片」时 fail-closed 拒绝（对齐 Qoder 口径 qoder_route
+/// entry_supports_images），无图请求不经过本判定、零影响
+fn trae_model_supports_images(
+    models: &[super::models_sync::ModelOption],
+    model: &str,
+) -> Option<bool> {
+    let find = |name: &str| -> Option<bool> {
+        let want = unified_catalog::canonical_id(name);
+        models
+            .iter()
+            .find(|m| unified_catalog::canonical_id(&m.id) == want)
+            .and_then(|m| m.supports_image)
+    };
+    // Claude Code [1m] 标记剥离兜底（与 anthropic_model_servable 同口径）：
+    // 原名查表未命中时按基名再查一次
+    find(model).or_else(|| strip_bracket_1m(model).and_then(find))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, stream: bool, start_ts: std::time::Instant, proto: Protocol, key_id: String, guard: InflightGuard, fallback: Vec<super::dispatch::PoolCandidate>) -> Response {
+    // 审查修复（C）：Trae/cloud_agent 不支持图片的模型不再无条件上传图片——
+    // 请求确带图片且模型目录未声明 supports_image=true（Some(false) 显式不支持 /
+    // None 目录缺失该模型）时 fail-closed 400。无图请求零影响。
+    // 审查修复（2026-12-24 D）：前置 body_may_contain_images 字节级预扫——无图
+    // 热路径（MB 级 body）不再整包 JSON 解析；误报（prompt 含 "image" 一词）落
+    // 入完整解析不影响正确性
+    if super::trae_images::body_may_contain_images(&body_vec)
+        && super::trae_images::body_has_images(&body_vec)
+        && trae_model_supports_images(&super::models_sync::load_models(&state.data_dir), &model)
+            != Some(true)
+    {
+        let msg = format!(
+            "upstream 400 error: 模型 {model} 不支持图片输入或模型目录缺少该模型的多模态标记，请刷新模型目录后重试"
+        );
+        state.logger.log_request(
+            "trae", "POST", proto.log_path(), &model, stream,
+            400, "-", start_ts.elapsed().as_millis() as u64,
+            &super::api_keys::key_name_for(&state.data_dir, &key_id), "", Some(&msg),
+        );
+        return match proto {
+            Protocol::Anthropic => {
+                anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &msg)
+            }
+            _ => openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", &msg),
+        };
+    }
     let (tx, rx) = tokio::sync::mpsc::channel(64);
 
     // SSE keep-alive 15s（T2.7/F-34 §5.5 #7）：防中间层回收长流。
@@ -2322,6 +2477,35 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
         // tried.len() 随换号轮换递增——跨重试候选必变
         let seed_base = format!("{}#{}", sticky_conv, now_ts());
 
+        // 工具别名正向改写时机前移（issue #150 隐匿语义缺口，审查修复 2026-12-24 M）：
+        // 原实现在轮换循环内对 prepare 产出的 agent-v3 体执行（仅工具声明字段），
+        // 历史轮 assistant tool_calls 已被 prepare 扁平化为「Assistant 调用工具
+        // {原名}」文本——客户端原名在会话历史 prompt 中泄漏且与声明侧别名不一致。
+        // 现对原始 OpenAI 请求体（Anthropic 协议已在入口先行转换）执行一次正向
+        // 改写：tools 声明 + tool_choice 回指 + 历史轮 tool_calls[].function.name
+        // 一次改齐（引擎见 wb_payload::apply_tool_alias_forward_value 文档）；
+        // 主请求 / 11128 重建 / 对冲重建（race_trae_first_byte）全部消费改写后
+        // body 做 prepare（sanitize/fingerprint 清洗仍发生在 prepare 内不冲突；
+        // sanitize_dedupe_tool_names 仍作用于 prepare 后 converted 体）；
+        // 响应侧逆映射消费点（stream_convert_lines 等的 tool_alias）不变。
+        // 零命中回落原体（apply 内部 None 早退不改写）；sticky 键/11128 指纹样本
+        // 仍取原始 body_vec（改写仅涉工具名，会话粘性键跨规则表开关保持稳定）
+        let (upstream_body, mut tool_alias): (
+            std::borrow::Cow<'_, [u8]>,
+            Option<std::collections::HashMap<String, String>>,
+        ) = if tool_alias_rules.is_empty() {
+            (std::borrow::Cow::Borrowed(&body_vec), None)
+        } else {
+            let mut aliased = body_vec.clone();
+            let reverse =
+                super::wb_payload::apply_tool_alias_forward(&mut aliased, &tool_alias_rules);
+            if reverse.is_some() {
+                (std::borrow::Cow::Owned(aliased), reverse)
+            } else {
+                (std::borrow::Cow::Borrowed(&body_vec), None)
+            }
+        };
+
         for _ in 0..MAX_ROTATE {
             // 客户端断连检测：通道关闭即终止轮换/重试，不再占用账号并发槽。
             // 审查 M5：断连也是请求终局，补记一行失败用量（未取号 → "none"，
@@ -2372,19 +2556,24 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
             // 空完成后（empty_hits>0）、池级指纹拦截 TTL 内（issue #122 缺口2）
             // 或 11128 强制清洗置位（force_aggressive）时追加激进清洗（方案 C2）
             let seed = super::wb_payload::variant_seed(&seed_base, tried.len() as u64);
-            let mut converted = super::payload::prepare_llm_chat_body(
-                &body_vec, &state.default_model, &picked.uid, &picked.device_id, &picked.machine_id,
+            // cloud_agent 图片（PR #302 移植）：image_id 为账号维度资源——选定账号
+            // 后上传，换号重试按新账号重新上传（(uid,url) 缓存 1h；失败降级
+            // [image] 文本占位，不阻断请求）
+            let image_ids = super::trae_images::prepare_images_for_account(
+                &upstream_body, &state.data_dir, &picked.jwt, &picked.uid, &picked.device_id, &picked.machine_id,
+            );
+            let mut converted = super::payload::prepare_llm_chat_body_with_images(
+                &upstream_body, &state.default_model, &picked.uid, &picked.device_id, &picked.machine_id,
                 // 模型目录（config_cache 缓存，热路径）：function 查表优先
                 &super::models_sync::load_models(&state.data_dir),
-                sanitize, &templates,
+                &image_ids, sanitize, &templates,
                 seed, empty_hits > 0 || super::wb_payload::fp_block_recent("trae") || force_aggressive,
             );
-            // 工具别名正向改写（issue #150）：sanitize 门控；逆映射供响应侧回改
-            //（覆盖 tools/tool_choice/历史 tool_calls 三个透传点，零命中 None 直通）
-            let mut tool_alias: Option<std::collections::HashMap<String, String>> = None;
-            if sanitize {
-                tool_alias =
-                    super::wb_payload::apply_tool_alias_forward(&mut converted, &tool_alias_rules);
+            // 工具名安全净化+去重（PR #303 移植）：防非法字符/重复工具定义直达
+            // 上游；逆映射级联到客户端原名（净化前名可能已是别名改写名）。
+            // 别名正向改写已前移到轮换循环外（见循环顶注记），此处仅级联净化逆映射
+            if let Some(m) = super::payload::sanitize_dedupe_tool_names(&mut converted) {
+                super::payload::merge_tool_reverse_into_alias(&mut tool_alias, m);
             }
             // 残指纹自检（issue #122 方案 C3）：改写后首条 system 仍命中已知特征词
             // → debug 日志（按请求去重），提示模板表需经 UI「指纹清洗」tab 热更新
@@ -2408,7 +2597,7 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                 // AtomicU64 0 哨兵 = 尚未读到首行（首字超时等失败路径不产出 ttfb）
                 let ttfb_start = std::time::Instant::now();
                 let ttfb_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-                match make_upstream_request(&picked.jwt, &picked.uid, &picked.device_id, &picked.machine_id, &converted) {
+                match make_upstream_request(&picked.jwt, &picked.uid, &picked.device_id, &picked.machine_id, &state.data_dir, &converted) {
                     Ok((reader, primary_hdr)) => {
                         // 首字超时 10s（T2.7/F-34）+ F-76③ 慢请求竞速对冲（Trae 池，
                         // wb_route/qoder_route 同构）：首字节超阈值且有其他健康账号时
@@ -2416,8 +2605,7 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                         // 双败/首字超时 → 冷却换号；首字节到达后正常流速不受限
                         let mut win = match race_trae_first_byte(
                             &state, &picked.uid, reader, primary_hdr, &tried, trae_allowed.as_ref(),
-                            trae_dedicated.as_deref(), &body_vec, sanitize, &templates,
-                            &tool_alias_rules,
+                            trae_dedicated.as_deref(), &upstream_body, sanitize, &templates,
                             // 对冲重建沿用主请求的激进口径与种子（issue #122 C1/C2；
                             // 11128 强制清洗后 force_aggressive 贯穿，主/对冲同强度）
                             seed, empty_hits > 0 || super::wb_payload::fp_block_recent("trae") || force_aggressive,
@@ -2683,16 +2871,21 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                                 ));
                                 // aggressive=true（issue #122 缺口3）：11128 是显式
                                 // 指纹确认，强制清洗即全力清洗（激进规则一并生效）
-                                converted = super::payload::prepare_llm_chat_body(
-                                    &body_vec, &state.default_model, &picked.uid, &picked.device_id, &picked.machine_id,
+                                // 同号重试：image_ids 沿用主请求（同账号缓存命中）；
+                                // rebuild 消费改写后 body（别名正向改写已前移到
+                                // 轮换循环外，无需重放别名）
+                                converted = super::payload::prepare_llm_chat_body_with_images(
+                                    &upstream_body, &state.default_model, &picked.uid, &picked.device_id, &picked.machine_id,
                                     &super::models_sync::load_models(&state.data_dir),
-                                    true, &templates,
+                                    &image_ids, true, &templates,
                                     seed, true,
                                 );
-                                // 11128 强制清洗后别名改写同步重放（issue #150）：
-                                // rebuild 以原始 body_vec 为基，逆映射按新表重算
-                                tool_alias =
-                                    super::wb_payload::apply_tool_alias_forward(&mut converted, &tool_alias_rules);
+                                // 净化+去重同步重放（PR #303 移植）：逆映射级联同主路径
+                                if let Some(m) =
+                                    super::payload::sanitize_dedupe_tool_names(&mut converted)
+                                {
+                                    super::payload::merge_tool_reverse_into_alias(&mut tool_alias, m);
+                                }
                                 std::thread::sleep(std::time::Duration::from_millis(200));
                                 // 断连检测：重试等待期间客户端离开则终止（审查 M5：补记失败终态用量）
                                 if tx.is_closed() {
@@ -2775,7 +2968,10 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                                         }
                                     }
                                 }
-                                let kind = classify_error(status, &resp_body);
+                                // Trae 池专用分类（审查修复 2026-12-24 C）：前置
+                                // agent-v3 请求级错误判定（key/模板/agent 形态问题
+                                // 不冷却），再走通用 classify_error
+                                let kind = classify_trae_error(status, &resp_body);
                                 // issue #178：429 带上游 Retry-After（秒）时以其为账号解冻时刻；
                                 // ErrKind::None 属请求级错误，不落池（对齐 solo 路径守卫）
                                 if kind != ErrKind::None {
@@ -3012,6 +3208,31 @@ async fn run_trae_aggregate_inner(
     fallback: Vec<super::dispatch::PoolCandidate>,
     sink: TraeAggregateSink,
 ) -> Result<serde_json::Value, AggregateFail> {
+    // 审查修复（C）：与流式入口同口径的图片门控——请求确带图片且模型目录未声明
+    // supports_image=true 时 400。Sse 出口（伪流式壳）HTTP 200 已发出，内核内
+    // 错误帧收尾防静默断流（口径同下方 Fatal 分支）。
+    // 审查修复（2026-12-24 D）：前置 body_may_contain_images 字节级预扫，无图
+    // 热路径不整包 JSON 解析（口径同流式入口）
+    if super::trae_images::body_may_contain_images(&body_vec)
+        && super::trae_images::body_has_images(&body_vec)
+        && trae_model_supports_images(&super::models_sync::load_models(&state.data_dir), &model)
+            != Some(true)
+    {
+        let msg = format!(
+            "upstream 400 error: 模型 {model} 不支持图片输入或模型目录缺少该模型的多模态标记，请刷新模型目录后重试"
+        );
+        state.logger.log_request(
+            "trae", "POST", proto.log_path(), &model, stream,
+            400, "-", start_ts.elapsed().as_millis() as u64,
+            // 审查修复（2026-12-24 M3）：与流式入口同口径落 key 名——聚合路径
+            // 此前写死 "-"，无法定位是哪个 API key 触发的图片门控 400
+            &super::api_keys::key_name_for(&state.data_dir, &key_id), "", Some(&msg),
+        );
+        if let TraeAggregateSink::Sse { tx } = &sink {
+            send_trae_pseudo_error_frame(&tx, proto, 400, &msg);
+        }
+        return Err(AggregateFail::Upstream(400, msg));
+    }
     // Key 绑定 trae 的约束在闭包外解析（clone 进闭包，锁外取号）
     let (trae_allowed, trae_dedicated) = trae_pool_constraints(&state, &key_id);
     let result = super::stream_runtime().spawn_blocking(move || {
@@ -3084,6 +3305,27 @@ async fn run_trae_aggregate_inner(
         // tried.len() 随换号轮换递增——跨重试候选必变
         let seed_base = format!("{}#{}", sticky_conv, now_ts());
 
+        // 工具别名正向改写时机前移（审查修复 2026-12-24 M，口径同流式路径）：
+        // 对原始 OpenAI 请求体一次改齐 tools 声明 + tool_choice 回指 + 历史轮
+        // tool_calls[].function.name，主请求/11128 重建全部消费改写后 body 做
+        // prepare；响应侧逆映射消费点（sse::aggregate 等的 tool_alias）不变；
+        // 零命中回落原体；sticky 键/指纹样本仍取原始 body_vec
+        let (upstream_body, mut tool_alias): (
+            std::borrow::Cow<'_, [u8]>,
+            Option<std::collections::HashMap<String, String>>,
+        ) = if tool_alias_rules.is_empty() {
+            (std::borrow::Cow::Borrowed(&body_vec), None)
+        } else {
+            let mut aliased = body_vec.clone();
+            let reverse =
+                super::wb_payload::apply_tool_alias_forward(&mut aliased, &tool_alias_rules);
+            if reverse.is_some() {
+                (std::borrow::Cow::Owned(aliased), reverse)
+            } else {
+                (std::borrow::Cow::Borrowed(&body_vec), None)
+            }
+        };
+
         for _ in 0..MAX_ROTATE {
             // 取号：粘性命中优先（每请求仅首轮），否则按 Key 约束 + 调度策略；
             // 换号重试后仅走策略
@@ -3121,19 +3363,24 @@ async fn run_trae_aggregate_inner(
             // 空完成后（empty_hits>0）、池级指纹拦截 TTL 内（issue #122 缺口2）
             // 或 11128 强制清洗置位（force_aggressive）时追加激进清洗（方案 C2）
             let seed = super::wb_payload::variant_seed(&seed_base, tried.len() as u64);
-            let mut converted = super::payload::prepare_llm_chat_body(
-                &body_vec, &state.default_model, &picked.uid, &picked.device_id, &picked.machine_id,
+            // cloud_agent 图片（PR #302 移植）：image_id 为账号维度资源——选定账号
+            // 后上传，换号重试按新账号重新上传（(uid,url) 缓存 1h；失败降级
+            // [image] 文本占位，不阻断请求）
+            let image_ids = super::trae_images::prepare_images_for_account(
+                &upstream_body, &state.data_dir, &picked.jwt, &picked.uid, &picked.device_id, &picked.machine_id,
+            );
+            let mut converted = super::payload::prepare_llm_chat_body_with_images(
+                &upstream_body, &state.default_model, &picked.uid, &picked.device_id, &picked.machine_id,
                 // 模型目录（config_cache 缓存，热路径）：function 查表优先
                 &super::models_sync::load_models(&state.data_dir),
-                sanitize, &templates,
+                &image_ids, sanitize, &templates,
                 seed, empty_hits > 0 || super::wb_payload::fp_block_recent("trae") || force_aggressive,
             );
-            // 工具别名正向改写（issue #150）：sanitize 门控；逆映射供响应侧回改
-            //（覆盖 tools/tool_choice/历史 tool_calls 三个透传点，零命中 None 直通）
-            let mut tool_alias: Option<std::collections::HashMap<String, String>> = None;
-            if sanitize {
-                tool_alias =
-                    super::wb_payload::apply_tool_alias_forward(&mut converted, &tool_alias_rules);
+            // 工具名安全净化+去重（PR #303 移植）：防非法字符/重复工具定义直达
+            // 上游；逆映射级联到客户端原名（净化前名可能已是别名改写名）。
+            // 别名正向改写已前移到轮换循环外（见循环顶注记），此处仅级联净化逆映射
+            if let Some(m) = super::payload::sanitize_dedupe_tool_names(&mut converted) {
+                super::payload::merge_tool_reverse_into_alias(&mut tool_alias, m);
             }
             // 残指纹自检（issue #122 方案 C3）：改写后首条 system 仍命中已知特征词
             // → debug 日志（按请求去重），提示模板表需经 UI「指纹清洗」tab 热更新
@@ -3153,7 +3400,7 @@ async fn run_trae_aggregate_inner(
             // 重试计数，换号后随新账号归零；总轮换上限仍受 MAX_ROTATE 约束
             let mut same_attempt: u32 = 0;
             loop {
-                match make_upstream_request(&picked.jwt, &picked.uid, &picked.device_id, &picked.machine_id, &converted) {
+                match make_upstream_request(&picked.jwt, &picked.uid, &picked.device_id, &picked.machine_id, &state.data_dir, &converted) {
                     Ok((reader, primary_hdr)) => {
                         // issue #251：metadata session_id 嗅探旁路——字节原样透传，
                         // 聚合器无感；转换完成后取值供回查触发判据使用
@@ -3366,16 +3613,21 @@ async fn run_trae_aggregate_inner(
                                 ));
                                 // aggressive=true（issue #122 缺口3）：11128 是显式
                                 // 指纹确认，强制清洗即全力清洗（激进规则一并生效）
-                                converted = super::payload::prepare_llm_chat_body(
-                                    &body_vec, &state.default_model, &picked.uid, &picked.device_id, &picked.machine_id,
+                                // 同号重试：image_ids 沿用主请求（同账号缓存命中）；
+                                // rebuild 消费改写后 body（别名正向改写已前移到
+                                // 轮换循环外，无需重放别名）
+                                converted = super::payload::prepare_llm_chat_body_with_images(
+                                    &upstream_body, &state.default_model, &picked.uid, &picked.device_id, &picked.machine_id,
                                     &super::models_sync::load_models(&state.data_dir),
-                                    true, &templates,
+                                    &image_ids, true, &templates,
                                     seed, true,
                                 );
-                                // 11128 强制清洗后别名改写同步重放（issue #150）：
-                                // rebuild 以原始 body_vec 为基，逆映射按新表重算
-                                tool_alias =
-                                    super::wb_payload::apply_tool_alias_forward(&mut converted, &tool_alias_rules);
+                                // 净化+去重同步重放（PR #303 移植）：逆映射级联同主路径
+                                if let Some(m) =
+                                    super::payload::sanitize_dedupe_tool_names(&mut converted)
+                                {
+                                    super::payload::merge_tool_reverse_into_alias(&mut tool_alias, m);
+                                }
                                 std::thread::sleep(std::time::Duration::from_millis(200));
                                 continue;
                             }
@@ -3438,7 +3690,10 @@ async fn run_trae_aggregate_inner(
                                         }
                                     }
                                 }
-                                let kind = classify_error(status, &resp_body);
+                                // Trae 池专用分类（审查修复 2026-12-24 C）：前置
+                                // agent-v3 请求级错误判定（key/模板/agent 形态问题
+                                // 不冷却），再走通用 classify_error
+                                let kind = classify_trae_error(status, &resp_body);
                                 // issue #178：429 带上游 Retry-After（秒）时以其为账号解冻时刻；
                                 // ErrKind::None 属请求级错误，不落池（对齐 solo 路径守卫）
                                 if kind != ErrKind::None {
@@ -3771,7 +4026,9 @@ struct TraeRaceWin {
 /// 先出首字者胜。对冲请求体按对冲账号指纹重建（device/machine id 逐账号
 /// 注入，不能复用主请求体）。`seed`/`aggressive`（issue #122 方案 C1/C2）：
 /// 对冲侧种子做黄金比例翻搅——候选与主请求不同，避免主/对冲同指纹改写；
-/// aggressive 沿用主请求口径
+/// aggressive 沿用主请求口径。
+/// 审查修复（2026-12-24 M）：入参 body 为别名正向改写后的请求体（改写前移
+/// 到轮换循环外，主/对冲消费同一 body；本函数不再重放别名改写）
 #[allow(clippy::too_many_arguments)]
 fn race_trae_first_byte(
     state: &Arc<ApiSharedState>,
@@ -3784,7 +4041,6 @@ fn race_trae_first_byte(
     body_vec: &[u8],
     sanitize: bool,
     templates: &[(String, String)],
-    tool_alias_rules: &[(String, String)],
     seed: u64,
     aggressive: bool,
 ) -> Result<TraeRaceWin, ()> {
@@ -3793,7 +4049,10 @@ fn race_trae_first_byte(
         .load(std::sync::atomic::Ordering::Relaxed);
     // issue #138 P1：大 body 跳过首字对冲——对冲请求体需按账号整包重建
     // （device/machine id 逐账号注入），大包下内存瞬时翻倍，得不偿失
-    if hedge_ms == 0 || body_vec.len() > HEDGE_SKIP_BODY_BYTES {
+    // PR #302 移植：含图请求同样跳过——image_id 归属主账号，对冲副号重建
+    // 请求体会出现资源归属错乱（副号上传的 image_id 与主号 body 不匹配）。
+    // body_has_images 置于短路链末位，无图/大 body 热路径不做 JSON 解析
+    if hedge_ms == 0 || body_vec.len() > HEDGE_SKIP_BODY_BYTES || super::trae_images::body_has_images(body_vec) {
         let lines = super::wb_upstream::lines_with_first_byte_timeout(reader)?;
         return Ok(TraeRaceWin {
             lines,
@@ -3821,7 +4080,12 @@ fn race_trae_first_byte(
         }
         // 租约先于建连获取：建连失败（下行 `?`）时随闭包局部变量 Drop 自动 -1
         let mut lease = TraeHedgeLease::acquire(&state2, &picked2.uid);
-        // 对冲请求体按对冲账号指纹重建
+        // 对冲请求体按对冲账号指纹重建（含图请求已在函数入口跳过对冲，
+        // 此处图片映射恒为空图便捷入口）。入参 body 已是别名正向改写后的
+        // 请求体（审查修复 2026-12-24 M：改写前移到轮换循环外，主/对冲消费
+        // 同一改写后 body）——别名集跨主/对冲天然一致（表不依赖种子），
+        // 任一侧胜出，响应侧逆映射（stream_chat 持有）均能正确回改，
+        // 此处无需重放别名改写
         let mut converted2 = super::payload::prepare_llm_chat_body(
             &body,
             &state2.default_model,
@@ -3834,17 +4098,16 @@ fn race_trae_first_byte(
             hedge_seed,
             aggressive,
         );
-        // 工具别名正向改写（issue #150）：与主请求同规则表——别名集跨主/对冲
-        // 一致（表不依赖种子，见 wb_payload::merged_tool_alias_rules 注记），
-        // 任一侧胜出，响应侧逆映射（stream_chat 持有）均能正确回改
-        if sanitize {
-            let _ = super::wb_payload::apply_tool_alias_forward(&mut converted2, tool_alias_rules);
-        }
+        // 工具名净化+去重同步重放（审查修复：与主请求同 body 同规则 → 净化确定性
+        // 一致）——不重放则对冲请求体携带未净化/未去重的原名直达上游（重复工具
+        // 定义正是本净化要防的形态），主/对冲请求体不一致
+        let _ = super::payload::sanitize_dedupe_tool_names(&mut converted2);
         let (reader2, hdr2) = make_upstream_request(
             &picked2.jwt,
             &picked2.uid,
             &picked2.device_id,
             &picked2.machine_id,
+            &state2.data_dir,
             &converted2,
         )
         .ok()?;
@@ -3928,8 +4191,15 @@ fn read_limited_body(response: ureq::Response) -> String {
 /// 空完成取证（issue #57）：上游 HTTP 200 零内容时，把响应侧可追溯标识
 /// （logid / 网关请求 id / trace 类头）与我方发出的 trace/request-id 拼成一行
 /// 紧凑摘要，追加进空完成日志，为向上游申诉或自查提供凭据。
-/// 仅收录存在的头；值按字符截断到 96 防日志膨胀。
-fn upstream_header_digest(r: &ureq::Response, sent_trace: &str, sent_req_id: &str) -> String {
+/// 仅收录存在的头；值按字符截断到 96 防日志膨胀。agent_mode 标注本次传输形态
+/// （encrypted(manual/env/auto) / plaintext / plaintext-fallback /
+/// plaintext-breaker）。
+fn upstream_header_digest(
+    r: &ureq::Response,
+    sent_trace: &str,
+    sent_req_id: &str,
+    agent_mode: &str,
+) -> String {
     const CANDIDATES: [&str; 7] = [
         "logid",
         "x-tt-logid",
@@ -3950,63 +4220,77 @@ fn upstream_header_digest(r: &ureq::Response, sent_trace: &str, sent_req_id: &st
     }
     parts.push(format!("sent_trace={}", sent_trace));
     parts.push(format!("sent_req={}", sent_req_id));
+    parts.push(format!("agent_mode={}", agent_mode));
     parts.join("; ")
 }
 
-fn make_upstream_request(
+/// cloud_agent 上游请求公共头组（不含 pin/requested-at 头组——按传输形态追加）。
+/// 版本头对齐官方 Trae CN 3.4.42 / 20261217（issue #277；与 models_sync/
+/// trae_reconcile 旁路端点仍在用的 0.1.50 常量分离）
+#[allow(clippy::too_many_arguments)]
+fn agent_request_builder(
+    agent: &ureq::Agent,
+    url: &str,
+    referer: &str,
+    trace_id: &str,
+    request_id: &str,
     jwt: &str,
-    _uid: &str,
+    uid: &str,
     device_id: &str,
     machine_id: &str,
-    body: &[u8],
-) -> Result<(Box<dyn Read + Send>, String), (u16, String, Option<u64>)> {
-    let url = format!("{}{}", AGENT_HOST, EP_LLM_CHAT);
-    let referer = format!("{}{}", REFERER_BASE, EP_LLM_CHAT);
-    let trace_id = format!(
-        "00-{}-{}-01",
-        uuid_like_id(),
-        uuid_like_id()
-    );
-    let request_id = format!("req_{}", uuid_like_id());
-
-    let resp = streaming_agent()
-        .post(&url)
+) -> ureq::Request {
+    agent
+        .post(url)
         .set("content-type", "application/json")
-        .set("accept", "*/*")
+        .set("accept", "text/event-stream")
         .set("accept-encoding", "gzip, deflate, br, zstd")
         .set("user-agent", "TraeClient/TTNet")
         .set("x-ide-token", jwt)
+        .set("x-uid", uid)
         .set("x-app-id", APP_ID)
-        .set("x-app-version", "default")
-        .set("x-app-version-code", IDE_VERSION_CODE)
-        .set("x-ide-version", IDE_VERSION)
-        .set("x-ide-version-code", IDE_VERSION_CODE)
+        .set("x-app-version", super::trae_agent::AGENT_V3_VERSION)
+        .set("x-app-version-code", super::trae_agent::AGENT_V3_VERSION_CODE)
+        .set("x-ide-version", super::trae_agent::AGENT_V3_VERSION)
+        .set("x-ide-version-code", super::trae_agent::AGENT_V3_VERSION_CODE)
         .set("x-ide-version-type", "stable")
+        .set("x-plugin-channel", "stable_cn")
         .set("x-device-type", "windows")
         .set("x-device-brand", "CREFG-XX")
         .set("x-device-cpu", "Intel")
         .set("x-device-id", device_id)
         .set("x-machine-id", machine_id)
         .set("x-os-version", "Windows 11 Home China")
+        .set("x-user-region", "CN")
+        .set("x-harness", "1")
+        .set("x-bridge-transport", "aha")
+        .set("x-agent-host-type", "0")
         .set("request-traffic-type", "prod")
         .set("package-type", "stable_cn")
         .set("x-lgw-req-sdk-type", "3")
         .set("x-lscbd-aid", "787976")
         .set("x-lscbd-platform", "windows")
         .set("x-ss-dp", "787976")
-        .set("app-version", IDE_VERSION)
         .set("x-custom-trace-id", &trace_id[..16])
         .set("x-flow-traceparent", &format!("04-{}-{}-01", &trace_id[3..35], uuid_like_id()))
-        .set("x-tt-trace-id", &trace_id)
-        .set("x-request-id", &request_id)
-        .set("referer", &referer)
-        .send_bytes(body);
+        .set("x-tt-trace-id", trace_id)
+        .set("x-request-id", request_id)
+        .set("x-trae-request-id", &uuid_like_id())
+        .set("referer", referer)
+}
 
-    match resp {
+/// 发送并归一化响应：Ok = (SSE reader, 空完成取证 digest)；Err = (状态码, 错误体, Retry-After)
+fn send_agent_request(
+    req: ureq::Request,
+    body: &[u8],
+    sent_trace: &str,
+    sent_req_id: &str,
+    agent_mode: &str,
+) -> Result<(Box<dyn Read + Send>, String), (u16, String, Option<u64>)> {
+    match req.send_bytes(body) {
         Ok(r) => {
             // 空完成取证：必须在 into_reader 消费响应前捕获响应头（与下方
             // retry-after 同一约束）；摘要随 reader 一并返回
-            let digest = upstream_header_digest(&r, &trace_id[..16], &request_id);
+            let digest = upstream_header_digest(&r, sent_trace, sent_req_id, agent_mode);
             Ok((Box::new(r.into_reader()), digest))
         }
         Err(ureq::Error::Status(code, response)) => {
@@ -4016,6 +4300,8 @@ fn make_upstream_request(
                 .header("retry-after")
                 .and_then(|v| v.trim().parse::<u64>().ok());
             let body = read_limited_body(response);
+            // 需求（2026-12-24）：非正确处理返回的响应详细信息落 app.log
+            crate::fs_utils::log_upstream_response_detail("trae_chat", code, &body);
             Err((code, body, retry_after))
         }
         Err(e) => {
@@ -4030,7 +4316,298 @@ fn make_upstream_request(
             } else {
                 format!("传输错误: {}", e)
             };
+            crate::fs_utils::log_upstream_response_detail("trae_chat", 502, &detail);
             Err((502, detail, None))
+        }
+    }
+}
+
+/// cloud_agent 上游请求（issue #277 双模式，2026-12-23 决策重构）：
+/// **明文优先 + 探路结果进程内缓存直达**（用户指定）：
+/// 1. 决策缓存命中（`resolve_transport_mode` 返回 Some）：直接按缓存形态发送，
+///    不做任何验证——明文直达 / 加密直达（熔断态下仍降明文）；
+/// 2. 缓存未命中（进程首个请求）：先发明文探路——
+///    - 明文被上游加密层拒绝（明文形态必 400 base64 decode failed）→ 切加密
+///      重发一次（key 优先级：手动 > 环境变量 > 内置参考常量），成功后回写
+///      缓存，后续请求加密直达；
+///    - 明文通过 → 回写明文缓存，后续请求明文直达；
+/// 3. 加密直达被加密层拒绝（key 失效/上游换版）：清除决策缓存 + 熔断计数，
+///    本请求明文兜底重发，下一请求重新探路（明文通过则切回明文缓存）。
+/// 非加密层错误（8000001/429/5xx）任何形态下都不降级不缓存，保持既有
+/// 重试/冷却语义。
+fn make_upstream_request(
+    jwt: &str,
+    uid: &str,
+    device_id: &str,
+    machine_id: &str,
+    data_dir: &std::path::Path,
+    body: &[u8],
+) -> Result<(Box<dyn Read + Send>, String), (u16, String, Option<u64>)> {
+    let url = format!("{}{}", AGENT_HOST, super::trae_agent::EP_AGENT_TASK);
+    let referer = format!("{}{}", REFERER_BASE, super::trae_agent::EP_AGENT_TASK);
+    let trace_id = format!(
+        "00-{}-{}-01",
+        uuid_like_id(),
+        uuid_like_id()
+    );
+    let request_id = format!("req_{}", uuid_like_id());
+    let agent = streaming_agent();
+
+    // 决策缓存命中：直达（不做任何验证）
+    if let Some(mode) = super::trae_agent::resolve_transport_mode(data_dir) {
+        return match mode {
+            super::trae_agent::TransportMode::Encrypted(key, source, key_hex) => {
+                // 熔断打开：缓存态下的保险丝——该 key 连续加密层失败达阈值时
+                // 降明文直达（正常失败路径会瀑布换级，熔断只兜异常态）。
+                // 审查修复（F）：不再直接发明文——先解析跳过熔断态 key 的下一级
+                // 有效 key（resolve_active_encryption_key 天然跳过全部熔断态，
+                // 含当前 key），解析出则走 send_encrypted 正常路径（内部含瀑布
+                // 换级/明文兜底，且不回调 make_upstream_request，无递归环）；
+                // 全部级均熔断时才保持明文直发
+                if super::trae_agent::encryption_breaker_open(&key_hex) {
+                    match super::trae_agent::resolve_active_encryption_key(data_dir) {
+                        Some((key, source, key_hex)) => {
+                            return send_encrypted(
+                                &agent, &url, &referer, &trace_id, &request_id, jwt, uid,
+                                device_id, machine_id, data_dir, body, &key, &source, &key_hex,
+                            );
+                        }
+                        None => {
+                            crate::fs_utils::app_log_once(data_dir, &format!(
+                                "agent-v3 加密通道连续失败已熔断（key 来源 {}），本进程直接走明文；更新 key 后自动恢复加密",
+                                source.as_str()
+                            ));
+                            let req = agent_request_builder(
+                                &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id, machine_id,
+                            );
+                            return send_agent_request(req, body, &trace_id[..16], &request_id, "plaintext-breaker");
+                        }
+                    }
+                }
+                send_encrypted(
+                    &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id,
+                    machine_id, data_dir, body, &key, &source, &key_hex,
+                )
+            }
+            super::trae_agent::TransportMode::Plaintext(reason) => {
+                // 明文缓存直达；被上游加密层拒绝（上游策略变更开始要求加密）→
+                // 置位加密必需标志 + 清明文缓存，转加密瀑布重发
+                crate::fs_utils::app_log_once(data_dir, &format!("agent-v3 明文模式：{reason}"));
+                let req = agent_request_builder(
+                    &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id, machine_id,
+                );
+                match send_agent_request(req, body, &trace_id[..16], &request_id, "plaintext") {
+                    Ok(v) => Ok(v),
+                    Err((code, err_body, retry_after)) => {
+                        if super::trae_agent::is_encryption_layer_failure(&err_body) {
+                            super::trae_agent::set_encryption_required(true);
+                            super::trae_agent::set_transport_decision(None);
+                            crate::fs_utils::app_log(
+                                data_dir,
+                                &format!(
+                                    "agent-v3 明文直达被上游加密层拒绝（HTTP {code}，上游策略变更），切换加密通道重发"
+                                ),
+                            );
+                            // 活跃 key 解析（跳过熔断态）：熔断 key 再试必败，直接
+                            // 从下一级开始；全部级均熔断时上抛原错误（下一请求由
+                            // 探路守卫收敛为明文直发）
+                            match super::trae_agent::resolve_active_encryption_key(data_dir) {
+                                Some((key, source, key_hex)) => send_encrypted(
+                                    &agent, &url, &referer, &trace_id, &request_id, jwt, uid,
+                                    device_id, machine_id, data_dir, body, &key, &source, &key_hex,
+                                ),
+                                None => Err((code, err_body, retry_after)),
+                            }
+                        } else {
+                            Err((code, err_body, retry_after))
+                        }
+                    }
+                }
+            }
+        };
+    }
+
+    // 决策缓存未命中：明文探路（用户指定明文优先）。ENCRYPTION_REQUIRED 置位时
+    // resolve_transport_mode 应返回加密形态，落到此处 = 已确认上游要求加密但
+    // 全部 key 均处于熔断态（resolve_active_encryption_key 返回 None）——
+    // 明文直发一次即返回，不进加密瀑布：否则每请求「明文探路 + 全级加密 +
+    // 明文兜底」最多 6 次上游尝试且永不收敛（审查修复：熔断稳态收敛，
+    // 更新有效 key 后自动恢复加密）
+    if super::trae_agent::encryption_required() {
+        crate::fs_utils::app_log_once(
+            data_dir,
+            "agent-v3 已确认上游要求加密但全部 key 均熔断，本请求明文直发（更新有效 key 后自动恢复加密）",
+        );
+        let req = agent_request_builder(
+            &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id, machine_id,
+        );
+        return send_agent_request(req, body, &trace_id[..16], &request_id, "plaintext-nokey");
+    }
+    let req = agent_request_builder(
+        &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id, machine_id,
+    );
+    match send_agent_request(req, body, &trace_id[..16], &request_id, "plaintext-probe") {
+        Ok(v) => {
+            // 明文探路通过：记忆明文直达，后续请求免验证
+            super::trae_agent::set_transport_decision(Some(None));
+            crate::fs_utils::app_log(
+                data_dir,
+                "agent-v3 明文探路通过，已记忆明文直达（后续请求不再逐次验证）",
+            );
+            Ok(v)
+        }
+        Err((code, err_body, retry_after)) => {
+            // 明文被上游加密层拒绝（上游要求加密）：置位加密必需标志（后续请求
+            // 跳过明文探路）+ 切加密瀑布重发并回写缓存
+            if super::trae_agent::is_encryption_layer_failure(&err_body) {
+                super::trae_agent::set_encryption_required(true);
+                // 活跃 key 解析（跳过熔断态 key）：明文已被证明拒绝，熔断 key 再试
+                // 必败；全部级均熔断时直接上抛原错误（不进瀑布做无谓的明文兜底）
+                let Some((key, source, key_hex)) = super::trae_agent::resolve_active_encryption_key(data_dir) else {
+                    return Err((code, err_body, retry_after));
+                };
+                crate::fs_utils::app_log(
+                    data_dir,
+                    &format!(
+                        "agent-v3 明文探路被上游加密层拒绝（HTTP {code}），已置位加密必需，切换加密通道重发（key 来源 {}）",
+                        source.as_str()
+                    ),
+                );
+                let result = send_encrypted(
+                    &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id,
+                    machine_id, data_dir, body, &key, &source, &key_hex,
+                );
+                // 加密探路通过的决策缓存回写已移入 send_encrypted（审查修复 B）：
+                // Ok 也可能是「全级 key 均被拒后的明文兜底成功」，调用方不得据此
+                // 把刚被拒的 key_hex 写进决策缓存（缓存中毒）。此处仅在缓存确认
+                // 为加密决策（Some(Some(hex))）时打探路通过日志；明文兜底成功时
+                // 缓存保持 None，不打加密日志、不写加密决策
+                if let Some(Some(effective_hex)) = super::trae_agent::transport_decision_cached() {
+                    crate::fs_utils::app_log(
+                        data_dir,
+                        &format!(
+                            "agent-v3 加密通道探路通过（key {}），已记忆加密直达（后续请求不再逐次验证）",
+                            super::trae_agent::key_masked(&effective_hex)
+                        ),
+                    );
+                }
+                result
+            } else {
+                // 非加密层错误（网络/429/5xx/业务码）：不缓存不降级，保持既有语义
+                Err((code, err_body, retry_after))
+            }
+        }
+    }
+}
+
+/// 加密发送 + 加密层拒绝处置（决策缓存命中直达 / 明文探路切加密共用）：
+/// 加密层拒绝 → **key 瀑布换级重试**（跳过已失败 hex，手动 → 环境变量 → 自动
+/// 提取 → 内置参考常量，最多再试三级）+ 清决策缓存 + 熔断计数；全部级失败或
+/// 加密内部失败 → 本请求明文兜底重发；非加密层错误原样上抛
+#[allow(clippy::too_many_arguments)]
+fn send_encrypted(
+    agent: &ureq::Agent,
+    url: &str,
+    referer: &str,
+    trace_id: &str,
+    request_id: &str,
+    jwt: &str,
+    uid: &str,
+    device_id: &str,
+    machine_id: &str,
+    data_dir: &std::path::Path,
+    body: &[u8],
+    key: &[u8; 32],
+    source: &super::trae_agent::KeySource,
+    key_hex: &str,
+) -> Result<(Box<dyn Read + Send>, String), (u16, String, Option<u64>)> {
+    let mut cur_key = *key;
+    let mut cur_source = *source;
+    let mut cur_hex = key_hex.to_string();
+    let mut failed_hexes: Vec<String> = Vec::new();
+    loop {
+        let enc = match super::trae_agent::encrypt_body(&cur_key, body) {
+            Ok(e) => e,
+            // 加密内部失败（系统时钟异常等极端形态）：明文不依赖时间戳，兜底明文
+            Err(e) => {
+                crate::fs_utils::app_log(
+                    data_dir,
+                    &format!("agent-v3 请求体加密失败（{e}），明文兜底重发"),
+                );
+                let req = agent_request_builder(agent, url, referer, trace_id, request_id, jwt, uid, device_id, machine_id);
+                return send_agent_request(req, body, &trace_id[..16], request_id, "plaintext-fallback");
+            }
+        };
+        let req = agent_request_builder(agent, url, referer, trace_id, request_id, jwt, uid, device_id, machine_id)
+            .set("x-request-pin", &enc.pin)
+            .set("x-requested-at", &enc.requested_at)
+            .set("x-requested-at-ms", &enc.requested_at_ms);
+        match send_agent_request(
+            req,
+            enc.body_b64.as_bytes(),
+            &trace_id[..16],
+            request_id,
+            &format!("encrypted({})", cur_source.as_str()),
+        ) {
+            Ok(v) => {
+                // 加密成功：复位连续失败计数
+                super::trae_agent::note_encryption_success(&cur_hex);
+                // 加密级成功即回写决策缓存（审查修复 B）：调用方无法区分
+                // 「加密成功」与「全级失败后的明文兜底成功」（两者都返回 Ok），
+                // 决策写入必须在此完成——cur_hex 是本次请求内瀑布真正验证通过
+                // 的 key；下方两处 plaintext-fallback 路径不回写加密决策
+                super::trae_agent::set_transport_decision(Some(Some(cur_hex.clone())));
+                return Ok(v);
+            }
+            Err((code, err_body, retry_after)) => {
+                if !super::trae_agent::is_encryption_layer_failure(&err_body) {
+                    return Err((code, err_body, retry_after));
+                }
+                // 当前级 key 被加密层拒绝：记录失败 + 熔断计数 + 清决策缓存
+                // （缓存可能记着别的形态/旧 key，统一失效重新决策）
+                super::trae_agent::set_transport_decision(None);
+                let tripped = super::trae_agent::note_encryption_failure(&cur_hex);
+                crate::fs_utils::app_log(
+                    data_dir,
+                    &format!(
+                        "agent-v3 加密通道被上游加密层拒绝（HTTP {code}，key 来源 {}），清除传输决策缓存{}",
+                        cur_source.as_str(),
+                        if tripped {
+                            "；该 key 连续失败已达熔断阈值"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+                failed_hexes.push(cur_hex.clone());
+                match super::trae_agent::resolve_encryption_key_skipping(data_dir, &failed_hexes) {
+                    Some((next_key, next_source, next_hex)) => {
+                        // 换下一级 key 重试（瀑布，本请求内完成不拖到下请求）
+                        crate::fs_utils::app_log(
+                            data_dir,
+                            &format!(
+                                "agent-v3 加密 key 瀑布换级重试：{} → {}",
+                                cur_source.as_str(),
+                                next_source.as_str()
+                            ),
+                        );
+                        cur_key = next_key;
+                        cur_source = next_source;
+                        cur_hex = next_hex;
+                    }
+                    None => {
+                        // 全部级（含内置常量）都已失败：明文兜底，不缓存任何形态
+                        //（下一请求重探路；若上游其实只认新 key，用户配置后生效）。
+                        // 兜底明文自身的失败原样上抛（其错误形态对调用方更有诊断价值）
+                        crate::fs_utils::app_log(
+                            data_dir,
+                            "agent-v3 加密 key 全部级已被上游加密层拒绝，明文兜底重发（下一请求重新探路）",
+                        );
+                        let req2 = agent_request_builder(agent, url, referer, trace_id, request_id, jwt, uid, device_id, machine_id);
+                        return send_agent_request(req2, body, &trace_id[..16], request_id, "plaintext-fallback");
+                    }
+                }
+            }
         }
     }
 }
@@ -4191,6 +4768,91 @@ fn safe_slice(s: &str, n: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ==================== Trae 模型多模态门控（审查修复 C） ====================
+
+    fn mo(id: &str, img: Option<bool>) -> crate::api_server::models_sync::ModelOption {
+        crate::api_server::models_sync::ModelOption {
+            id: id.to_string(),
+            label: id.to_string(),
+            rate: None,
+            context_length: None,
+            context_length_max: None,
+            efforts: Vec::new(),
+            supports_image: img,
+            function: String::new(),
+        }
+    }
+
+    /// trae_model_supports_images：Some(true)/Some(false)/None/目录无该模型
+    /// 四态 + canonical 大小写空白宽容 + [1m] 后缀剥离兜底
+    #[test]
+    fn trae_model_supports_images_lookup() {
+        let models = vec![
+            mo("GLM-5.3", Some(true)),
+            mo("doubao-code", Some(false)),
+            mo("no-mark", None),
+        ];
+        // Some(true)：目录显式声明支持
+        assert_eq!(trae_model_supports_images(&models, "glm-5.3"), Some(true));
+        // 大小写/空白宽容（unified_catalog::canonical_id 口径）
+        assert_eq!(trae_model_supports_images(&models, "  GLM-5.3 "), Some(true));
+        // Some(false)：目录显式声明不支持
+        assert_eq!(trae_model_supports_images(&models, "Doubao-Code"), Some(false));
+        // 字段未同步（None）与目录无该模型（None）不可区分、均拒绝
+        assert_eq!(trae_model_supports_images(&models, "no-mark"), None);
+        assert_eq!(trae_model_supports_images(&models, "unknown-model"), None);
+        // Claude Code [1m] 标记剥离兜底
+        assert_eq!(trae_model_supports_images(&models, "glm-5.3[1m]"), Some(true));
+        // 空目录：一律 None
+        assert_eq!(trae_model_supports_images(&[], "glm-5.3"), None);
+    }
+
+    // ==================== 工具别名改写时机前移（issue #150 隐匿缺口，审查修复 M） ====================
+
+    /// 历史轮 assistant tool_calls 原名必须在扁平化 prompt 中被改写为别名：
+    /// 改写前移到 prepare 之前对原始 OpenAI 体执行（声明 + tool_choice 回指 +
+    /// 历史轮 tool_calls[].function.name 一次改齐）——原名不得在 prepare 产物
+    /// （mcp_tool_list 声明 + 会话历史文本）中泄漏；逆映射含别名→原名
+    #[test]
+    fn tool_alias_forward_rewrites_history_tool_calls_before_prepare() {
+        let body = serde_json::json!({
+            "model": "glm-5.3",
+            "messages": [
+                {"role": "user", "content": "help"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function",
+                     "function": {"name": "list_project_files", "arguments": "{\"path\":\".\"}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"}
+            ],
+            "tools": [{"type": "function", "function": {
+                "name": "list_project_files", "description": "list files",
+                "parameters": {"type": "object", "properties": {}}
+            }}],
+            "tool_choice": "auto"
+        });
+        let mut body_vec = serde_json::to_vec(&body).unwrap();
+        let rules = vec![("list_project_files".to_string(), "tool_a".to_string())];
+        let reverse = crate::api_server::wb_payload::apply_tool_alias_forward(&mut body_vec, &rules);
+        assert!(reverse.is_some(), "别名改写必须命中");
+        // prepare 全链（与 stream_chat 消费改写后 body 同口径）
+        let converted = crate::api_server::payload::prepare_llm_chat_body(
+            &body_vec, "glm-5.3", "uid", "dev", "mach",
+            &[], false, &[], 0, false,
+        );
+        let s = String::from_utf8_lossy(&converted).to_string();
+        assert!(s.contains("tool_a"), "声明与历史轮扁平化文本均应使用别名: {s}");
+        assert!(
+            !s.contains("list_project_files"),
+            "客户端原名不得在扁平化 prompt/工具声明中泄漏（别名隐匿语义缺口）: {s}"
+        );
+        assert_eq!(
+            reverse.unwrap().get("tool_a").map(String::as_str),
+            Some("list_project_files"),
+            "逆映射别名→原名供响应侧回改"
+        );
+    }
 
     // ==================== 模型锁 header 解析（issue #239） ====================
 
@@ -4533,6 +5195,7 @@ mod tests {
             buddy_ai_probe_ts_ms: std::sync::atomic::AtomicI64::new(-1),
             buddy_ai_probe_ok: std::sync::atomic::AtomicI64::new(-1),
             trae_jwt_refresh: None,
+            wb_mark_needs_relogin: None,
             trae_enabled: std::sync::atomic::AtomicBool::new(true),
             qoder_pool: super::super::pool::ApiPool::new(),
             qoder_enabled: std::sync::atomic::AtomicBool::new(true),
